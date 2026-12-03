@@ -18,7 +18,7 @@
 # It reads a PostgreSQL shop database (tables public.customers, public.orders, public.order_lines) with the postgres
 # connector: read-only SELECT queries whose values are bound parameters. Check it with (no database needed):
 #   streamwright validate examples/sources/readers/postgres_demo
-# Run it (pip install streamwright-postgres; DuckDB installs its postgres extension on the first connect):
+# Run it (streamwright connectors install postgres; DuckDB installs its postgres extension on the first connect):
 #   STREAMWRIGHT_SECRET_PG_PASSWORD='...' streamwright run examples/sources/readers/postgres_demo --set pg_host=db.example.com \
 #     --allow-connector postgres --output jsonl:out
 # The connection keys are config; the password comes from secrets only (STREAMWRIGHT_SECRET_<NAME> environment variables or

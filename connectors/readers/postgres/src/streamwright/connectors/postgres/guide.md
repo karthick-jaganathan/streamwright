@@ -67,5 +67,5 @@ its own; the Engines column says which engine takes an argument.
 | Engine | Adapter | Notes |
 |---|---|---|
 | source (`streamwright run`) | `engines/source.py` | DuckDB's postgres extension on a locked connection of its own, attached READ_ONLY; pages of 1,000 records; the server applies `statement_timeout` |
-| DuckDBJob | `engines/duckdb.py` | attached under the connection's name, read-only unless an output or the state uses it; `runtime.state.connection` keeps the job's state in a schema (`pip install "streamwright-postgres[state]"`) |
-| SparkJob | `engines/spark.py` | JDBC (`org.postgresql:postgresql`); merges, deletes and state through psycopg on the driver; `pip install "streamwright-postgres[spark]"` |
+| DuckDBJob | `engines/duckdb.py` | attached under the connection's name, read-only unless an output or the state uses it; `runtime.state.connection` keeps the job's state in a schema (`pip install "psycopg[binary]>=3.1"`) |
+| SparkJob | `engines/spark.py` | JDBC (`org.postgresql:postgresql`); merges, deletes and state through psycopg on the driver; needs `streamwright-spark` and `psycopg[binary]>=3.1` |

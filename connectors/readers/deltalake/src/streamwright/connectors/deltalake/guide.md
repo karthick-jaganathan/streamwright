@@ -72,6 +72,6 @@ verbatim to `.option()` (e.g. `readChangeFeed: true`, `startingVersion: 3`); the
 | Engine | Adapter | Notes |
 |---|---|---|
 | source (`streamwright run`) | `engines/source.py` | DuckDB's delta extension on a locked sandbox of its own; pages of 1,000 records |
-| DuckDBJob | `engines/duckdb.py` | reads with delta_scan; writes with delta-rs (`pip install "streamwright-deltalake[duckdb]"`) |
-| SparkJob | `engines/spark.py` | delta-spark through the `storage` connection's filesystem; `pip install "streamwright-deltalake[spark]"` |
+| DuckDBJob | `engines/duckdb.py` | reads with delta_scan; writes with delta-rs (`pip install "deltalake>=1.7"`) |
+| SparkJob | `engines/spark.py` | delta-spark through the `storage` connection's filesystem; needs `streamwright-spark[delta]` |
 

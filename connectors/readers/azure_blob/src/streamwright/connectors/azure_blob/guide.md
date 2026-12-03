@@ -57,4 +57,4 @@ runs on Spark only.
 |---|---|---|
 | source (`streamwright run`) | `engines/source.py` | DuckDB's azure extension on a locked connection of its own; one temporary secret scoped to the roots |
 | DuckDBJob | `engines/duckdb.py` | reads only; one secret per root, scoped to it |
-| SparkJob | `engines/spark.py` | the ABFS filesystem (`abfss://container@account.dfs.core.windows.net/`); `pip install "streamwright-azure_blob[spark]"` |
+| SparkJob | `engines/spark.py` | the ABFS filesystem (`abfss://container@account.dfs.core.windows.net/`); needs `streamwright-spark` |

@@ -313,7 +313,7 @@ def test_connectors_are_found_through_entry_points(tmp_path, monkeypatch):
         with pytest.raises(ComponentLoadError, match=r"old \(streamwright-test-connector\) is not a "
                                                      r"ConnectorDefinition"):
             components.load("old")
-        with pytest.raises(ComponentLoadError, match="install it with: pip install streamwright-not-there"):
+        with pytest.raises(ComponentLoadError, match="install it with `streamwright connectors install not_there`"):
             components.load("not_there")
         with pytest.raises(ComponentLoadError, match="not in the allowed list"):
             components.load("entry_test", allowed=["google_ads"])
@@ -515,7 +515,7 @@ def test_cli_runs_connectors_and_checks_them_first(fake, tmp_path, monkeypatch, 
     source["auth"]["provider"] = "not_installed"  # a `call:` runs on the connector of auth.provider
     caplog.clear()
     assert cli.main(["run", str(write_source(tmp_path, monkeypatch, source))]) == 2
-    assert "pip install streamwright-not-installed" in caplog.text
+    assert "streamwright connectors install not_installed" in caplog.text
 
     assert cli.main(["connectors"]) == 0
     assert "fake" in capsys.readouterr().out.split()

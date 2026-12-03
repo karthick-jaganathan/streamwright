@@ -17,7 +17,7 @@
 # Example source folder (see docs/design/source-format.md): this file, and one file per stream in streams/.
 # It reads local files committed next to it (data/: CSV, Parquet and JSON lines) with the files connector, so it runs
 # offline. Check it with: streamwright validate examples/sources/readers/files_demo
-# Run it (pip install streamwright-files):
+# Run it (streamwright connectors install files):
 #   streamwright run examples/sources/readers/files_demo --set data_root=examples/sources/readers/files_demo/data --allow-connector files
 # Paths are relative to the first root; nothing outside the roots can be read (symbolic links are followed first).
 kind: source

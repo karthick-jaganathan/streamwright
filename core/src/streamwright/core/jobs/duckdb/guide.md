@@ -54,8 +54,9 @@ policy skipped too), 1 invalid job, failed run or lock held, 2 usage or input er
   (the keys its adapter or connector declares as secret).
 - `connections`: `provider` plus that provider's keys. `duckdb` (a database file, attached under the connection's
   name) and `files` (local `roots`) are built in; other providers need their connector's DuckDB adapter
-  (`pip install streamwright-s3`, `-gcs`, `-azure-blob`, `-postgres`, `-mysql`, `-deltalake`). A connection only a
-  call step uses needs the connector itself. Credentials go into per-connection, per-root scoped DuckDB secrets.
+  (`streamwright connectors install s3`; likewise `gcs`, `azure_blob`, `postgres`, `mysql`, `deltalake`). A
+  connection only a call step uses needs the connector itself. Credentials go into per-connection, per-root scoped
+  DuckDB secrets.
 - `steps` (one namespace with outputs; order comes from the SQL the parser reads and `{{ step.column }}`
   references):
   - `sql`: DuckDB SQL over earlier steps (`materialize: view | table`). Tables of a database connection
@@ -355,7 +356,7 @@ outputs:
 
 ## Brokers: consume and publish
 A job consumes a topic or queue with one consume step and publishes events with publish outputs, on the Kafka and SQS
-connectors' DuckDB adapters (`pip install streamwright-kafka`, `streamwright-sqs`); the shapes are SparkJob's.
+connectors' DuckDB adapters (`streamwright connectors install kafka sqs`); the shapes are SparkJob's.
 
 ```yaml
 connections:

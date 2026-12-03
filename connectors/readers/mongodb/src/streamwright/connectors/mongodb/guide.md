@@ -42,4 +42,4 @@ takes an argument.
 | Engine | Adapter | Notes |
 |---|---|---|
 | source (`streamwright run`) | `engines/source.py` | pymongo; the first page is read through the stream's rate limit and retries (server timeouts are retryable) |
-| SparkJob | `engines/spark.py` | `org.mongodb.spark:mongo-spark-connector_2.12`; `pip install "streamwright-mongodb[spark]"` |
+| SparkJob | `engines/spark.py` | `org.mongodb.spark:mongo-spark-connector_2.12`; needs `streamwright-spark` |

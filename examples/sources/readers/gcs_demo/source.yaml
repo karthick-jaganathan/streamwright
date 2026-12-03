@@ -18,7 +18,7 @@
 # It reads csv and parquet objects from a Google Cloud Storage bucket with the gcs connector, through GCS's
 # S3-compatible access with an HMAC key. Check it with (no network, no bucket needed):
 #   streamwright validate examples/sources/readers/gcs_demo
-# Run it (pip install streamwright-gcs; DuckDB installs its httpfs extension on the first connect):
+# Run it (streamwright connectors install gcs; DuckDB installs its httpfs extension on the first connect):
 #   STREAMWRIGHT_SECRET_GCS_KEY_ID=GOOG1E... STREAMWRIGHT_SECRET_GCS_SECRET=... \
 #     streamwright run examples/sources/readers/gcs_demo --set bucket_root=gs://my-bucket/exports/ --allow-connector gcs --output jsonl:out
 # The HMAC key comes from secrets only (STREAMWRIGHT_SECRET_<NAME> environment variables or --secrets FILE) and is redacted.

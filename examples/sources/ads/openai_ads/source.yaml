@@ -16,7 +16,7 @@
 
 # Example source folder: this file, and one file per stream in streams/.
 # Check it with: streamwright validate examples/sources/ads/openai_ads
-# Run it (pip install streamwright-openai-ads): streamwright run examples/sources/ads/openai_ads --set account_ids=...
+# Run it (streamwright connectors install openai_ads): streamwright run examples/sources/ads/openai_ads --set account_ids=...
 # Secrets come from STREAMWRIGHT_SECRET_<NAME> environment variables or --secrets FILE.
 kind: source
 name: openai_ads_demo

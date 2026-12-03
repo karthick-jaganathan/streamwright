@@ -12,7 +12,7 @@ The user guide (connection, operations and their arguments, the format options, 
 the spec and the engines' capabilities.
 
 **DuckDBJob's local files are this connector** (there is no built-in `files` provider any more): a DuckDBJob with
-`provider: files` needs `streamwright-files` installed (`pip install streamwright-files`).
+`provider: files` needs `streamwright-files` installed (`streamwright connectors install files`).
 
 ## Install
 
