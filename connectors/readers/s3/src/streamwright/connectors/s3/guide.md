@@ -47,4 +47,4 @@ Engines column of each table says which engine takes an argument (each engine de
 |---|---|---|
 | source (`streamwright run`) | `engines/source.py` | DuckDB httpfs on a locked connection of its own; one temporary secret scoped to the roots |
 | DuckDBJob | `engines/duckdb.py` | one secret per root, scoped to it, so two connections never share credentials |
-| SparkJob | `engines/spark.py` | the S3A filesystem (`s3a://`), per-bucket endpoint/region settings; `pip install "streamwright-s3[spark]"` |
+| SparkJob | `engines/spark.py` | the S3A filesystem (`s3a://`), per-bucket endpoint/region settings; needs `streamwright-spark` |

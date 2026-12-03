@@ -16,7 +16,7 @@
 
 # Example source folder: this file, and one file per stream in streams/.
 # Check it with: streamwright validate examples/sources/readers/mongodb_demo
-# Run it (pip install streamwright-mongodb): streamwright run examples/sources/readers/mongodb_demo
+# Run it (streamwright connectors install mongodb): streamwright run examples/sources/readers/mongodb_demo
 # Secrets come from STREAMWRIGHT_SECRET_<NAME> environment variables or --secrets FILE.
 kind: source
 name: mongodb_demo

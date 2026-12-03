@@ -56,4 +56,4 @@ own; the Engines column says which engine takes an argument.
 |---|---|---|
 | source (`streamwright run`) | `engines/source.py` | DuckDB's mysql extension on a locked connection of its own, attached READ_ONLY; pages of 1,000 records; the connector interrupts a statement past `statement_timeout` |
 | DuckDBJob | `engines/duckdb.py` | attached under the connection's name, read-only unless an output uses it |
-| SparkJob | `engines/spark.py` | JDBC (`com.mysql:mysql-connector-j`); merges and deletes through pymysql on the driver; `pip install "streamwright-mysql[spark]"` |
+| SparkJob | `engines/spark.py` | JDBC (`com.mysql:mysql-connector-j`); merges and deletes through pymysql on the driver; needs `streamwright-spark` and `pymysql>=1.1` |

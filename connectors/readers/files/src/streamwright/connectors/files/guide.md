@@ -17,7 +17,7 @@ roots: ["{{ config.data_root }}"]      # the only folders files can be read from
   SparkJob) or to the job's folder (DuckDBJob).
 - The source engine needs each root to exist; DuckDBJob and Spark outputs create the folders they write to.
 - DuckDBJob's `files` provider is this connector: install `streamwright-files` to read or write local files from a
-  DuckDBJob (`pip install streamwright-files`).
+  DuckDBJob (`streamwright connectors install files`).
 
 ## Operations
 
@@ -69,4 +69,4 @@ written; parquet its values with decimals exact.
 |---|---|---|
 | source (`streamwright run`) | `engines/source.py` | reads only; a locked DuckDB connection of its own |
 | DuckDBJob | `engines/duckdb.py` | reads and writes; roots relative to the job's folder; writes create the folders |
-| SparkJob | `engines/spark.py` | Spark's native `file://` filesystem (no jar); `pip install "streamwright-files[spark]"` |
+| SparkJob | `engines/spark.py` | Spark's native `file://` filesystem (no jar); needs `streamwright-spark` |

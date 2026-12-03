@@ -18,7 +18,7 @@
 # It reads csv, jsonl and parquet objects from an S3 bucket (or an S3-compatible store) with the s3 connector.
 # Check it with (no network, no bucket needed):
 #   streamwright validate examples/sources/readers/s3_demo
-# Run it (pip install streamwright-s3; DuckDB installs its httpfs extension on the first connect):
+# Run it (streamwright connectors install s3; DuckDB installs its httpfs extension on the first connect):
 #   STREAMWRIGHT_SECRET_S3_KEY_ID=AKIA... STREAMWRIGHT_SECRET_S3_SECRET=... \
 #     streamwright run examples/sources/readers/s3_demo --set bucket_root=s3://my-bucket/exports/ --allow-connector s3 --output jsonl:out
 # The credentials come from secrets only (STREAMWRIGHT_SECRET_<NAME> environment variables or --secrets FILE) and are

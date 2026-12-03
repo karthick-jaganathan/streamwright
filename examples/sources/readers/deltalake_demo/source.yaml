@@ -16,7 +16,7 @@
 
 # Example source folder: this file, and one file per stream in streams/.
 # Check it with: streamwright validate examples/sources/readers/deltalake_demo
-# Run it (pip install streamwright-deltalake): streamwright run examples/sources/readers/deltalake_demo
+# Run it (streamwright connectors install deltalake): streamwright run examples/sources/readers/deltalake_demo
 # Secrets come from STREAMWRIGHT_SECRET_<NAME> environment variables or --secrets FILE.
 kind: source
 name: deltalake_demo

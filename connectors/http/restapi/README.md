@@ -5,12 +5,6 @@ The `restapi` connector enables declarative HTTP stream definitions for any REST
 ## Installation
 
 ```bash
-pip install streamwright-restapi
-```
-
-Or via StreamWright CLI:
-
-```bash
 streamwright connectors install restapi
 ```
 

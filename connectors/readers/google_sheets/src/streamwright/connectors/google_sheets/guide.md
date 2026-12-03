@@ -65,7 +65,7 @@ export:
 | Engine | Adapter | Notes |
 |---|---|---|
 | source (`streamwright run`, DuckDBJob call steps) | `engines/source.py` | the Sheets API v4 over the core HTTP client; credentials in headers |
-| SparkJob | `engines/spark.py` | runs on the Spark driver: records are fetched through the same client and pinned in the batch manifest for replay, so executors never call Google; `pip install "streamwright-google-sheets[spark]"` |
+| SparkJob | `engines/spark.py` | runs on the Spark driver: records are fetched through the same client and pinned in the batch manifest for replay, so executors never call Google; needs `streamwright-spark` |
 
 ### SparkJob
 

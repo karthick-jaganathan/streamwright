@@ -16,7 +16,7 @@
 
 # Example source folder: this file, and one file per stream in streams/.
 # Check it with: streamwright validate examples/sources/ads/apple_ads
-# Run it (pip install streamwright-apple-ads): streamwright run examples/sources/ads/apple_ads
+# Run it (streamwright connectors install apple_ads): streamwright run examples/sources/ads/apple_ads
 # Secrets come from STREAMWRIGHT_SECRET_<NAME> environment variables or --secrets FILE.
 kind: source
 name: apple_ads_demo

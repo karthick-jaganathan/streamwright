@@ -130,8 +130,8 @@ def _not_allowed(name, allowed):
 
 
 def _not_installed(name):
-    return ComponentLoadError("connector %r is not installed; install it with: pip install %s" % (
-        name, package_name(name)))
+    return ComponentLoadError("connector %r is not installed; install it with `streamwright connectors install %s`" % (
+        name, name))
 
 
 def _cached(name, cached):

@@ -15,7 +15,7 @@
 # **************************************************************************/
 
 # Campaigns, then each campaign's ad groups: a call step partitioned by the values of an earlier step.
-# Run it (pip install streamwright-google-ads):
+# Run it (streamwright connectors install google_ads):
 #   streamwright run examples/google_ads/jobs/ad_groups/sync.yaml \
 #     --set customer_id=<customer id> --set login_customer_id=<manager id> --secrets secrets.yaml
 kind: DuckDBJob

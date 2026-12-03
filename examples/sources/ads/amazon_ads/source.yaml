@@ -16,7 +16,7 @@
 
 # Example source folder: this file, and one file per stream in streams/.
 # Check it with: streamwright validate examples/sources/ads/amazon_ads
-# Run it (pip install streamwright-amazon-ads): streamwright run examples/sources/ads/amazon_ads
+# Run it (streamwright connectors install amazon_ads): streamwright run examples/sources/ads/amazon_ads
 # Secrets come from STREAMWRIGHT_SECRET_<NAME> environment variables or --secrets FILE.
 #
 # Alternatively, static Bearer token authentication can be used:
