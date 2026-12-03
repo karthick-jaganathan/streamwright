@@ -129,5 +129,5 @@ outputs:
 
 runtime:
   state:
-    sqlite: ../../.streamwright/google_ads_conversion_actions_create.state.db
+    sqlite: state.db
     scope: "customer:{{ config.customer_id }}"

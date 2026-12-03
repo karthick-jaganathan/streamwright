@@ -112,8 +112,20 @@ def test_campaigns_are_created_and_a_rejected_row_fails_alone(tmp_path, graph):
     assert first["special_ad_categories"] == [] and "op" not in first
     assert _outbox(tmp_path) == [
         ("applied", {"id": "900"}, None, None),
-        ("failed", None, "100", "Invalid parameter: Objective BOGUS is invalid."),
+        ("failed", {"tag": "unclassified", "then": "continue",       # the error's fields, for error rules
+                    "error": {"type": "OAuthException", "http_status": 400, "fbtrace_id": "trace-1"}},
+         "100", "Invalid parameter: Objective BOGUS is invalid."),
         ("applied", {"id": "902"}, None, None)]
+
+
+def test_a_bad_token_fails_the_batch_at_once_by_the_connector_s_rule(tmp_path, graph):
+    graph.add_callback("POST", GRAPH + "/act_123/campaigns", callback=_answers(
+        _error(190, "Error validating access token"), {"id": "901"}, {"id": "902"}))
+    job = _job(tmp_path, CAMPAIGNS, arguments={"id": "act_123", **STATIC}, on_row_error="continue", chunk_size=1)
+    result = run_job(job, secrets=dict(SECRETS))
+    assert result.exit_code == 1 and "error rule no_access (then: fail): 190: " in result.error
+    assert len(graph.calls) == 1                                    # the output stopped after that call
+    assert [status for status, *_ in _outbox(tmp_path)] == ["failed", "pending", "pending"]
 
 
 def test_a_transient_error_mid_chunk_keeps_the_earlier_rows_and_holds_the_rest(tmp_path, graph):
@@ -134,7 +146,7 @@ def test_updates_need_an_id_and_deletes_need_allow_remove(tmp_path, graph):
     assert run_job(job, secrets=dict(SECRETS)).exit_code == 0
     assert _form(graph.calls[0]) == {"status": "ACTIVE", "daily_budget": 7500}
     assert [(status, row_result, code) for status, row_result, code, _ in _outbox(tmp_path)] == [
-        ("applied", {"id": "601"}, None), ("failed", None, "INVALID_ROW")]
+        ("applied", {"id": "601"}, None), ("failed", {"tag": "unclassified", "then": "continue"}, "INVALID_ROW")]
 
     graph.add_callback("DELETE", GRAPH + "/77/", callback=_answers({"success": True}))
     removes = "SELECT 'remove' AS op, '77' AS id"

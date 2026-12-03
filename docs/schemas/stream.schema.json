@@ -4,6 +4,7 @@
   "definitions": {
     "async_job": {
       "additionalProperties": false,
+      "description": "A report-style request: submit a job, poll its status until it is done, then download its file or read its results.",
       "oneOf": [
         {
           "required": [
@@ -91,6 +92,7 @@
       "type": "object"
     },
     "auth": {
+      "description": "How requests sign in: a built-in HTTP scheme by `type` (oauth2_refresh_token, api_key, bearer, basic), or an installed connector (`provider`).",
       "else": {
         "allOf": [
           {
@@ -285,6 +287,7 @@
     },
     "export": {
       "additionalProperties": false,
+      "description": "One output of a stream: the step whose rows it writes, their primary key and its file name.",
       "properties": {
         "<<": {},
         "description": {
@@ -342,6 +345,7 @@
           }
         }
       ],
+      "description": "An HTTP request: its path (after http.base_url), method, params, headers and JSON body, and how its records and pages are read.",
       "properties": {
         "<<": {},
         "headers": {
@@ -386,6 +390,7 @@
     },
     "incremental": {
       "additionalProperties": false,
+      "description": "Incremental reads by date: the cursor field, the first run's start, the window each read covers and the days read again (lookback).",
       "properties": {
         "<<": {},
         "cursor_field": {
@@ -556,6 +561,7 @@
           }
         }
       ],
+      "description": "One input: its type, whether it is required, its default and the values it accepts.",
       "properties": {
         "<<": {},
         "default": {
@@ -618,6 +624,7 @@
       "additionalProperties": {
         "$ref": "#/definitions/input"
       },
+      "description": "Inputs by name: spec.config (values given with --set) or spec.secrets (STREAMWRIGHT_SECRET_<NAME> or --secrets).",
       "propertyNames": {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "type": "string"
@@ -629,6 +636,7 @@
     },
     "job_request": {
       "additionalProperties": false,
+      "description": "A step of an async job (its submit or its results): the operation it invokes.",
       "properties": {
         "<<": {},
         "operation": {
@@ -641,7 +649,7 @@
       "type": "object"
     },
     "operation": {
-      "description": "What the request invokes on the auth.provider connector, which decides the kind: a call (service, method, arguments) of an SDK connector, or an HTTP request (path, method, params, ...).",
+      "description": "What a request invokes: a call (service, method, arguments) of an SDK connector, or an HTTP request (path, method, params, ...).",
       "oneOf": [
         {
           "$ref": "#/definitions/call"
@@ -854,6 +862,7 @@
           }
         }
       ],
+      "description": "How a request reads every page, by `type`: none, offset, cursor, page_number or link_header.",
       "properties": {
         "type": {
           "enum": [
@@ -871,6 +880,7 @@
       "type": "object"
     },
     "partition": {
+      "description": "The stream runs once per partition: per listed value, per value of a parent stream's field, or per distinct combination of a parent's fields.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -949,6 +959,7 @@
     },
     "poll_condition": {
       "additionalProperties": false,
+      "description": "A test of the status response: the value at `path` equals a value, or is in a list.",
       "properties": {
         "<<": {},
         "equals": {},
@@ -1028,6 +1039,7 @@
     },
     "rate_limit": {
       "additionalProperties": false,
+      "description": "At most `requests` requests every `per`, e.g. 10 per 1s.",
       "properties": {
         "<<": {},
         "per": {
@@ -1038,6 +1050,13 @@
         "requests": {
           "minimum": 1,
           "type": "integer"
+        },
+        "shared_by": {
+          "description": "One limiter for everything a run does through this connector with the same value (its fan-out passes, steps and outputs), e.g. {{ config.account_id }}.",
+          "type": [
+            "string",
+            "integer"
+          ]
         }
       },
       "required": [
@@ -1048,6 +1067,7 @@
     },
     "records": {
       "additionalProperties": false,
+      "description": "Where a response holds its records: the dotted `path` of the list; `explode`: a list field whose items become records (keeping the parent's other fields).",
       "properties": {
         "<<": {},
         "explode": {
@@ -1075,6 +1095,7 @@
           ]
         }
       },
+      "description": "One named request of a stream (an operation or an async job): its rows are a table of the stream's SQL.",
       "oneOf": [
         {
           "not": {
@@ -1135,6 +1156,7 @@
       "type": "object"
     },
     "request_partition": {
+      "description": "A request runs once per partition: per listed value, per value of an earlier request's or step's field, or per combination of fields; see batch_size.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -1232,6 +1254,7 @@
     },
     "retry": {
       "additionalProperties": false,
+      "description": "Which failures are tried again (HTTP status or provider error codes), how often, and the wait between tries.",
       "properties": {
         "<<": {},
         "backoff": {
@@ -1262,8 +1285,27 @@
       },
       "type": "object"
     },
+    "runtime": {
+      "additionalProperties": false,
+      "description": "The DuckDB the streams' SQL runs in (a stream's own runtime replaces source.yaml's, key by key).",
+      "properties": {
+        "<<": {},
+        "memory_limit": {
+          "description": "DuckDB's memory limit, e.g. 512MB, 4GB or 80% (default 1GB).",
+          "pattern": "^[0-9]+(\\.[0-9]+)?\\s*([KkMmGgTt]([Ii]?[Bb])?|%)$",
+          "type": "string"
+        },
+        "threads": {
+          "description": "DuckDB threads for the SQL (default 1).",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "step": {
       "additionalProperties": false,
+      "description": "One SQL step: a DuckDB SELECT whose result is a table named after the step.",
       "properties": {
         "<<": {},
         "description": {
@@ -1287,9 +1329,11 @@
     },
     "stream": {
       "additionalProperties": false,
+      "description": "One stream: its requests, partitions, incremental reads, SQL transform and exports.",
       "properties": {
         "<<": {},
         "description": {
+          "description": "What the stream reads.",
           "type": "string"
         },
         "export": {
@@ -1308,16 +1352,19 @@
           "$ref": "#/definitions/incremental"
         },
         "kind": {
+          "description": "Optional in a stream file.",
           "enum": [
             "stream"
           ],
           "type": "string"
         },
         "name": {
+          "description": "The stream's name (a stream file's name is its file name).",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
           "type": "string"
         },
         "on_partition_error": {
+          "description": "A partition that fails: fail the stream, skip it (the run is partial) or warn (left out, with a warning).",
           "enum": [
             "fail",
             "skip",
@@ -1325,6 +1372,7 @@
           ]
         },
         "partitions": {
+          "description": "The stream runs once per partition.",
           "items": {
             "$ref": "#/definitions/partition"
           },
@@ -1333,6 +1381,7 @@
         },
         "policy": {
           "additionalProperties": false,
+          "description": "The stream's retry, rate limit, timeout and on_error (replacing the source's).",
           "properties": {
             "<<": {},
             "on_error": {
@@ -1372,6 +1421,9 @@
           },
           "minItems": 1,
           "type": "array"
+        },
+        "runtime": {
+          "$ref": "#/definitions/runtime"
         },
         "transform": {
           "$ref": "#/definitions/transform"
@@ -1416,6 +1468,7 @@
   "properties": {
     "<<": {},
     "description": {
+      "description": "What the stream reads.",
       "type": "string"
     },
     "export": {
@@ -1434,12 +1487,14 @@
       "$ref": "#/definitions/incremental"
     },
     "kind": {
+      "description": "Optional in a stream file.",
       "enum": [
         "stream"
       ],
       "type": "string"
     },
     "on_partition_error": {
+      "description": "A partition that fails: fail the stream, skip it (the run is partial) or warn (left out, with a warning).",
       "enum": [
         "fail",
         "skip",
@@ -1447,6 +1502,7 @@
       ]
     },
     "partitions": {
+      "description": "The stream runs once per partition.",
       "items": {
         "$ref": "#/definitions/partition"
       },
@@ -1455,6 +1511,7 @@
     },
     "policy": {
       "additionalProperties": false,
+      "description": "The stream's retry, rate limit, timeout and on_error (replacing the source's).",
       "properties": {
         "<<": {},
         "on_error": {
@@ -1494,6 +1551,9 @@
       },
       "minItems": 1,
       "type": "array"
+    },
+    "runtime": {
+      "$ref": "#/definitions/runtime"
     },
     "transform": {
       "$ref": "#/definitions/transform"

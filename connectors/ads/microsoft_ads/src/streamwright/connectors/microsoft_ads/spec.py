@@ -100,5 +100,7 @@ CONNECTOR = ConnectorDefinition(
     # SOAP error codes (InternalError, CallRateExceeded, ConcurrentRequestOverLimit) and OAuth errors worth
     # retrying; a stream's `retry.codes` replace them
     retry_codes=(0, 117, 207, "temporarily_unavailable", "server_error"),
+    # a rejected row's error beyond its code (its ErrorCode) and message (writes._details): what error rules may match
+    error_fields=("numeric_code", "field_path", "type"),
     loggers=("suds.client", "suds.transport")  # bingads SOAP messages and HTTP,
 )

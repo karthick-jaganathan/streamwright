@@ -158,10 +158,11 @@ def add_fan_out_arguments(parser):
     """--allow-lookup-exec, --fan-out-concurrency, --fan-out-on-failure (they override runtime.fan_out)."""
     add_lookup_exec_argument(parser)
     parser.add_argument("--fan-out-concurrency", type=_attempts, metavar="N",
-                        help="runtime.fan_out: how many items (accounts) run at once (overrides fan_out.concurrency)")
+                        help="runtime.fan_out: how many items (accounts) run at once (overrides the outermost "
+                             "level's fan_out.concurrency)")
     parser.add_argument("--fan-out-on-failure", choices=["continue", "stop"],
                         help="runtime.fan_out: after an item fails, continue with the others (default) or start no "
-                             "new item (overrides fan_out.on_failure)")
+                             "new item (overrides fan_out.on_failure at every level)")
     return parser
 
 

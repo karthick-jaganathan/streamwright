@@ -115,7 +115,8 @@ def test_rows_google_rejects_fail_alone_and_the_rest_are_sent_again(tmp_path, se
     assert [event.transaction_id for event in ingestion.requests[1].events] == ["t-0", "t-2"]
     assert _outbox(tmp_path) == [
         ("applied", {"request_id": "req-2", "record_index": 0}, None, None),
-        ("failed", None, "INVALID_HEX_ENCODING",
+        ("failed", {"tag": "unclassified", "then": "continue", "error": {"field": "user_data.user_identifiers"}},
+         "INVALID_HEX_ENCODING",
          "Email is not hex encoded. (field: user_data.user_identifiers); INVALID_SHA256_FORMAT"),
         ("applied", {"request_id": "req-2", "record_index": 1,
                      "warnings": [{"field": "cart_data.items[0].merchant_product_id",

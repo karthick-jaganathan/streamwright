@@ -20,7 +20,7 @@ The DuckDBJob command line (registered for `kind: DuckDBJob` in the `streamwrigh
 
   validate JOB [--graph]
   plan JOB
-  run JOB [--secrets FILE] [--dry-run] [--summary FILE]
+  run JOB [--secrets FILE] [--dry-run] [--summary FILE] [--response FILE]
   (every command: --config FILE, --set NAME=VALUE, --overlay FILE, --allow-connector NAME, --strict, and the logging
   options of `streamwright run`: --log-level, --log NAME=LEVEL, --log-format, --log-config, --log-max-chars)
 
@@ -34,6 +34,8 @@ import argparse
 import logging
 import sys
 from types import MappingProxyType
+
+import yaml
 
 from streamwright.core.cli.help_format import DescriptionFormatter
 from streamwright.core.cli.jobs import (
@@ -53,14 +55,17 @@ from streamwright.core.cli.jobs import (
     batch_problems,
     resolve_job,
 )
-from streamwright.core.cli.log_options import log_setup
+from streamwright.core.cli.log_options import add_run_log_options, log_setup, run_log_settings
 from streamwright.core.config.inputs import InputError, parse_duration, read_values_file
 from streamwright.core.jobs.duckdb.engine import JobInvalidError, redactor, run_job, validate_job
 from streamwright.core.jobs.duckdb.results import describe_output, output_counts
 from streamwright.core.jobs.inputs import read_config_values
+from streamwright.core.jobs.lookups.passes import walk_passes
 from streamwright.core.jobs.manifest import JobError
 from streamwright.core.jobs.payload import PayloadError, read_payload
+from streamwright.core.jobs.run_logs import run_command
 from streamwright.core.jobs.state import StateError
+from streamwright.core.jobs.types import BUSY_EXIT
 from streamwright.core.runtime import logs
 from streamwright.core.runtime.logs.lines import fields, iso_time, utc_now
 
@@ -129,6 +134,16 @@ def _cmd_plan(args):
     return SUCCESS
 
 
+def _manifest_name(path):
+    """The job's `name` from its manifest, for a run that failed before it had a result (None when unreadable)."""
+    try:
+        with open(path, encoding="utf-8") as stream:
+            found = yaml.safe_load(stream)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    return found.get("name") if isinstance(found, dict) and isinstance(found.get("name"), str) else None
+
+
 def _run_summary(args, result, started_at, failure):
     """The --summary of a job run: status, times, job, batches, each output's rows and files, and the error."""
     finished_at = utc_now()
@@ -136,11 +151,15 @@ def _run_summary(args, result, started_at, failure):
                 "files": [location for location in result.locations.get(name, ()) if location],
                 "already_committed": name in result.skipped}
                for name, rows in sorted(result.outputs.items())] if result is not None else []
-    summary = {"status": "ok" if failure is None and result is not None and not result.exit_code else "failed",
+    summary = {"status": "ok" if failure is None and result is not None and not result.exit_code else "busy"
+               if failure is None and result is not None and result.exit_code == BUSY_EXIT else "failed",
                "started_at": iso_time(started_at), "finished_at": iso_time(finished_at),
                "duration_s": round((finished_at - started_at).total_seconds(), 3),
-               "job": result.job_name if result else None, "manifest": args.job, "dry_run": args.dry_run,
+               "job": result.job_name if result else _manifest_name(args.job), "manifest": args.job,
+               "dry_run": args.dry_run,
                "job_ids": list(result.batches) if result else [], "outputs": outputs}
+    if result is not None and result.responses:
+        summary["responses"] = result.responses
     if result is not None and result.fan_out:
         summary.update(fan_out=result.fan_out, passes=result.passes)
     if summary["status"] == "ok" and result.lock_skipped:
@@ -157,7 +176,9 @@ def _run_summary(args, result, started_at, failure):
 
 
 def _cmd_run(args):
-    problems = [problem for problem in (logs.summary_problem(args.summary), *batch_problems(args)) if problem]
+    problems = [problem for problem in (logs.summary_problem(args.summary),
+                                        logs.summary_problem(args.response, "--response"), *batch_problems(args))
+                if problem]
     if problems:
         for problem in problems:
             _log_error("%s", problem, event="run_refused")
@@ -172,7 +193,8 @@ def _cmd_run(args):
                          failed_job_policy=args.failed_job_policy, max_job_attempts=args.max_job_attempts,
                          allow_lookup_exec=args.allow_lookup_exec, fan_out_concurrency=args.fan_out_concurrency,
                          fan_out_on_failure=args.fan_out_on_failure, input_source=args.input_source,
-                         interval=parse_duration(args.interval or "10s").total_seconds())
+                         interval=parse_duration(args.interval or "10s").total_seconds(),
+                         run_logs=run_log_settings(args) or False, request_id=getattr(args, "request_id", None))
     except BaseException as exc:
         failure = exc
         raise
@@ -185,24 +207,47 @@ def _cmd_run(args):
             except (OSError, TypeError, ValueError) as exc:
                 _log_error("could not write the summary %s: %s", args.summary, exc, event="run_summary")
                 summary_written = False
+        if args.response and result is not None:
+            try:
+                logs.write_responses(args.response, result.responses)
+            except (OSError, TypeError, ValueError) as exc:
+                _log_error("could not write the responses %s: %s", args.response, exc, event="run_summary")
+                summary_written = False
     if args.dry_run:                       # the plan is what --dry-run asks for: stdout
         sys.stdout.write("Job: %s\n%s\n" % (result.job_name, result.plan))
         return SUCCESS if summary_written else FAILURE
     _log_outcome(result)
-    if result.exit_code:
+    if result.exit_code == BUSY_EXIT:
+        LOG.warning("run busy (exit %d): %s; run it again later", BUSY_EXIT, result.error or "another run holds "
+                    "its lease", extra=fields(event="run_busy"))
+    elif result.exit_code:
         _log_error("run failed: %s", result.error or "see the log", event="run_failed")
     return result.exit_code or (SUCCESS if summary_written else FAILURE)
 
 
+def _inner_name(fan_out, depth):
+    """The `as` of the level below the `depth`th (1: the outermost's items)."""
+    for _ in range(depth):
+        fan_out = fan_out.get("fan_out") or {}
+    return fan_out.get("as", "item")
+
+
 def _log_outcome(result):
-    """The run's recap as one log line (and one per runtime.fan_out item): its batches, what each output wrote."""
-    for entry in result.passes:
-        LOG.log(logging.INFO if entry["status"] in ("ok", "skipped") else logging.WARNING, "%s %s %s: %s",
-                result.fan_out["as"], entry["item"], entry["status"].replace("_", " "),
-                entry.get("error") or "%d batch(es); %s" % (len(entry.get("job_ids") or ()), ", ".join(
-                    describe_output(name, rows, entry.get("rejected") or {}, result.apply_outputs)
-                    for name, rows in sorted((entry.get("outputs") or {}).items())) or "nothing to write"),
-                extra=fields(event="pass_end", status=entry["status"]))
+    """
+    The run's recap as one log line (and one per runtime.fan_out item: an ERROR when it failed, a WARNING when it did
+    not run): its batches, what each output wrote.
+    """
+    levels = {"ok": logging.INFO, "skipped": logging.INFO, "failed": logging.ERROR}
+    for path, entry in walk_passes(result.fan_out, result.passes):     # an outer item after its own
+        if "passes" in entry:
+            text = entry.get("error") or "%d %s(s)" % (len(entry["passes"]), _inner_name(result.fan_out, len(path)))
+        else:
+            text = entry.get("error") or "%d batch(es); %s" % (len(entry.get("job_ids") or ()), ", ".join(
+                describe_output(name, rows, entry.get("rejected") or {}, result.apply_outputs)
+                for name, rows in sorted((entry.get("outputs") or {}).items())) or "nothing to write")
+        LOG.log(levels.get(entry["status"], logging.WARNING), "%s %s: %s", " ".join(
+            "%s %s" % step for step in path), entry["status"].replace("_", " "), text,
+            extra=fields(event="pass_end", status=entry["status"]))
     if result.lock_skipped:
         LOG.info("job %s skipped: the lock tokens it needs are held (lock policy prune)", result.job_name,
                  extra=fields(event="run_end", status="skipped"))
@@ -219,10 +264,11 @@ def _log_outcome(result):
         elif locations:
             written += " -> %d files (%s)" % (len(locations), ", ".join(locations))
         parts.append(written)
-    LOG.info("job %s %s: %d batch(es)%s%s", result.job_name, "failed" if result.exit_code else "finished",
+    ended = "busy" if result.exit_code == BUSY_EXIT else "failed" if result.exit_code else "finished"
+    LOG.info("job %s %s: %d batch(es)%s%s", result.job_name, ended,
              len(result.batches), " (%s)" % ", ".join(result.batches) if result.batches else "",
              "; " + "; ".join(parts) if parts else ("" if result.exit_code else "; nothing to write"),
-             extra=fields(event="run_end", status="failed" if result.exit_code else "ok",
+             extra=fields(event="run_end", status={"finished": "ok"}.get(ended, ended),
                           outputs=dict(result.outputs),
                           **({"rejected": dict(result.rejected)} if result.rejected else {})))
 
@@ -288,6 +334,9 @@ def build_parser(prog="streamwright duckdb"):
                           "skipped when the lock policy pruned all its work, or failed), times, its batches' job ids, "
                           "each output's rows and files, and the error; a bare --summary logs it instead, as one INFO "
                           "line of compact JSON (event run_summary)")
+    run.add_argument("--response", metavar="FILE",
+                     help="write the rows of the job's response outputs (provider: response) to FILE as JSON lines, "
+                          "{\"output\": NAME, \"row\": {...}}, atomically; - for stdout")
     _inputs(run, secrets=True)
     add_job_key_argument(run, "; needs a persistent runtime.state")
     add_input_argument(run, "its rows are the batch's `input` table")
@@ -296,6 +345,7 @@ def build_parser(prog="streamwright duckdb"):
     add_failed_job_arguments(run)
     add_fan_out_arguments(run)
     add_batch_arguments(run)
+    add_run_log_options(run)
     run.set_defaults(func=_cmd_run, parser=run)
     return parser
 
@@ -311,6 +361,21 @@ def main(argv=None, prog="streamwright"):
     if args.log_setup is None:
         return INVALID_INPUT
     try:
+        if args.subcommand != "run":
+            return _command(args)
+        # the run takes the command's request id: what the command says of it (its recap, its errors) is the run's,
+        # in its log file too, which ends with the command's exit code
+        with run_command(job=_manifest_name(args.job)) as command:
+            args.request_id = command.request_id
+            command.exit_code = _command(args)
+        return command.exit_code
+    finally:
+        args.log_setup.close()
+
+
+def _command(args):
+    """The command's exit code; its errors logged."""
+    try:
         return args.func(args)
     except (InputError, JobError) as exc:
         _log_error("%s", exc)
@@ -323,8 +388,6 @@ def main(argv=None, prog="streamwright"):
             raise
         _log_error("run failed: %s: %s", type(exc).__name__, exc, event="run_failed")
         return FAILURE
-    finally:
-        args.log_setup.close()
 
 
 if __name__ == "__main__":

@@ -3,7 +3,9 @@
 ```
 jobs/
   campaigns/sync.yaml               campaigns into a DuckDB warehouse (a call step, SQL, a merge)
-  campaigns/create.yaml             campaigns created from a list; existing names skipped
+  campaigns/create.yaml             campaigns created from a list; existing names skipped; a response per campaign
+  campaigns/list.yaml               an account's campaigns by status and name, returned to the caller (a response)
+  keywords/performance.yaml         daily keyword performance written to one file per run, with a summary response
   campaigns/update.yaml             campaigns updated (name, status, budget) by id or resource name
   ad_groups/sync.yaml               campaigns, then each campaign's ad groups (partitions)
   conversion_actions/create.yaml    offline click-conversion actions created; existing names skipped
@@ -52,6 +54,11 @@ What a run logs, per job:
   (`[google_ads_conversions_upload_folder file=conversions-02.json ...]`); a second run skips the files already
   uploaded (`skip: job_key=file-..., reason=a batch with this job key already ran`) and uploads new or changed ones.
 - **conversion_actions/create.yaml**, **campaigns/create.yaml**: a line per item that exists already, then each new
-  item's resource name or Google's reason, from the output's results.
+  item's resource name or Google's reason, from the output's results. campaigns/create.yaml also returns a row per
+  campaign of the list (created, failed or skipped): `--response -` prints it.
+- **campaigns/list.yaml**, **keywords/performance.yaml**: reads. The first returns its rows (`--response -`); the
+  second writes its rows to `.streamwright/exports/google_ads/keywords/<run id>.jsonl.gz` and returns a one-row
+  summary.
 
-`examples/serve/serve.yaml` serves these jobs over HTTP (`streamwright serve`).
+[`services/serve/serve.yaml`](../../services/serve/) serves these jobs over HTTP (`streamwright serve`), and
+[`services/console/`](../../services/console/) shows their runs and batches.

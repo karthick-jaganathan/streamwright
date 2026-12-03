@@ -16,12 +16,13 @@
 # **************************************************************************/
 """Table sw_requests: the queue of `streamwright serve`: each row is one job run a caller requested over HTTP."""
 
-from sqlalchemy import Column, DateTime, Index, Integer, PrimaryKeyConstraint, String, Table, Text, UniqueConstraint
+from sqlalchemy import Column, Index, Integer, PrimaryKeyConstraint, String, Table, Text, UniqueConstraint
 
 from streamwright.core.jobs.state.tables.base import (
     JSON_TYPE,
     KEY_LEN,
     STATUS_LEN,
+    TIMESTAMP_TYPE,
     created_at_column,
     metadata,
     updated_at_column,
@@ -47,13 +48,13 @@ sw_requests = Table(
     Column("request_id", String(KEY_LEN), nullable=False, comment="The request id of the run's log lines."),
     Column("attempts", Integer, nullable=False, server_default="0", comment="How many times a worker claimed it."),
     Column("worker_id", String(KEY_LEN), nullable=True, comment="The worker running it."),
-    Column("claim_expires_at", DateTime(timezone=True), nullable=True,
+    Column("claim_expires_at", TIMESTAMP_TYPE, nullable=True,
            comment="The worker's claim ends then unless renewed: another worker may take the run over."),
     Column("result", JSON_TYPE, nullable=True, comment="The run summary (as --summary writes it)."),
     Column("error_code", String(KEY_LEN), nullable=True, comment="Why the run failed, as a code."),
     Column("error_message", Text, nullable=True, comment="The failure, secrets redacted."),
-    Column("started_at", DateTime(timezone=True), nullable=True, comment="When a worker first claimed it."),
-    Column("finished_at", DateTime(timezone=True), nullable=True, comment="When it ended."),
+    Column("started_at", TIMESTAMP_TYPE, nullable=True, comment="When a worker first claimed it."),
+    Column("finished_at", TIMESTAMP_TYPE, nullable=True, comment="When it ended."),
     created_at_column(),
     updated_at_column(),
     PrimaryKeyConstraint("run_id", name="pk_sw_requests"),

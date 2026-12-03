@@ -28,6 +28,7 @@ from streamwright.core.jobs.state.dialects import (
 from streamwright.core.jobs.state.protocol import (
     STATUSES,
     TERMINAL_STATUSES,
+    JobKeyTakenError,
     LeaseHeldError,
     MigrationsPendingError,
     StaleLeaseError,
@@ -43,6 +44,7 @@ __all__ = [
     "STATUSES",
     "TERMINAL_STATUSES",
     "DuckDBDialect",
+    "JobKeyTakenError",
     "LeaseHeldError",
     "MigrationsPendingError",
     "MySQLDialect",

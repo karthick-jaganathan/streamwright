@@ -28,8 +28,9 @@ internal shape only.
                                             request: {path, method, params, headers, json, records}, paginator
       policy: {retry, rate_limit, timeout, on_error, page_size}
                                             retry, rate_limit, timeout, on_error, page_size
-      apply:  {chunk_size, on_row_error, nulls, on_unknown, allow_remove}
-                                            chunk_size, on_row_error, nulls, on_unknown, allow_remove
+      apply:  {chunk_size, on_row_error, error_threshold, error_rules, nulls, on_unknown, allow_remove}
+                                            chunk_size, on_row_error, error_threshold, error_rules, nulls, on_unknown,
+                                            allow_remove
     connections (REST connectors)
       http:   {base_url, headers, params_encoding, records, paginator}
       policy: {retry, rate_limit}           base_url, headers, params_encoding, records, paginator, retry, rate_limit
@@ -43,6 +44,7 @@ import copy
 from types import MappingProxyType
 
 from streamwright.core.jobs.fields import Field
+from streamwright.core.runtime.error_rules import THEN as ERROR_RULE_THEN
 
 __all__ = ["APPLY_FIELD", "APPLY_KEYS", "ASYNC_JOB_FIELD", "CALL_KEYS", "CONNECTION_GROUPS", "CONNECTION_HTTP_KEYS",
            "CONNECTION_POLICY_KEYS", "NULLS", "ON_ROW_ERROR", "ON_UNKNOWN", "OPERATION_FIELD", "POLICY_FIELD",
@@ -52,7 +54,7 @@ __all__ = ["APPLY_FIELD", "APPLY_KEYS", "ASYNC_JOB_FIELD", "CALL_KEYS", "CONNECT
 CALL_KEYS = ("service", "method", "arguments")
 REQUEST_KEYS = ("path", "method", "params", "headers", "json", "records", "paginator")
 POLICY_KEYS = ("retry", "rate_limit", "timeout", "on_error", "page_size")
-APPLY_KEYS = ("chunk_size", "on_row_error", "nulls", "on_unknown", "allow_remove")
+APPLY_KEYS = ("chunk_size", "on_row_error", "error_threshold", "error_rules", "nulls", "on_unknown", "allow_remove")
 CONNECTION_HTTP_KEYS = ("base_url", "headers", "params_encoding", "records", "paginator")
 CONNECTION_POLICY_KEYS = ("retry", "rate_limit")
 ON_ROW_ERROR = ("fail", "continue")
@@ -93,16 +95,35 @@ ASYNC_JOB_FIELD = Field("object", fields={
                                         "compression": Field("string", enum=("none", "zip", "gzip"))})},
     description="call steps: a report job (submit, poll, then results or a download) instead of an `operation:`; "
                 "the source engine runs it (docs/design/source-format.md, async jobs)")
+RATE_LIMIT_FIELD = Field("object", fields={
+    "requests": Field("integer", required=True, minimum=1),
+    "per": Field(("string", "number"), required=True, description="a duration like 1s, or seconds"),
+    "shared_by": Field(("string", "integer"),
+                       description="one limiter for every pass, step and output of the run on this connection with "
+                                   "the same value, e.g. {{ config.account_id }}")},
+    description="at most `requests` calls every `per`")
 POLICY_FIELD = Field("object", fields={
-    "retry": _OBJECT, "rate_limit": _OBJECT, "page_size": Field("integer", minimum=1),
+    "retry": _OBJECT, "rate_limit": RATE_LIMIT_FIELD, "page_size": Field("integer", minimum=1),
     "on_error": Field("string", enum=("fail", "skip", "warn")),
     "timeout": Field(("number", "string"), description="per-call timeout, seconds or a duration like `30s`")},
     description="how the call behaves: retries, throttling, timeout, failures, page size")
 APPLY_FIELD = Field("object", fields={
     "chunk_size": Field("integer", minimum=1, description="rows per call (at most the operation's max_chunk, its "
                                                           "default)"),
-    "on_row_error": Field("string", enum=ON_ROW_ERROR, description="a rejected row stops the run (fail, the "
-                                                                   "default) or is only recorded"),
+    "on_row_error": Field("string", enum=ON_ROW_ERROR, description="a rejected row no error rule matches stops the "
+                                                                   "run (fail, the default) or is only recorded"),
+    "error_threshold": Field(("integer", "string"), description="the rejected rows let through (continue) a batch may "
+                                                                "have, a number (10) or a share (5%) of its rows not "
+                                                                "ignored; above it the batch fails (none: no limit)"),
+    "error_rules": Field("array", items=Field("object", fields={
+        "tag": Field("string", required=True, description="your name for this error (unclassified: no rule matched)"),
+        "match": Field("object", required=True, open=True,
+                       description="every key must match: code (one or a list), message_pattern (a regex, or a "
+                                   "list: any) or a field of the connector's error_fields (e.g. subcode)"),
+        "then": Field("string", required=True, enum=ERROR_RULE_THEN,
+                      description="ignore (known: never fails the batch, not counted), continue (counted by "
+                                  "error_threshold) or fail (fails the batch at once)")}),
+        description="what a rejected row means, in order (the first match wins; the connector's own rules after)"),
     "nulls": Field("string", enum=NULLS, description="a NULL field fails its row (error, the default), is left out "
                                                      "(skip_field) or clears the field"),
     "on_unknown": Field("string", enum=ON_UNKNOWN, description="a cut-short call of a non-idempotent operation is "
@@ -110,14 +131,15 @@ APPLY_FIELD = Field("object", fields={
                                                                "up in the vendor (reconcile)"),
     "allow_remove": Field("boolean", description="rows may use the operation's destructive actions")},
     description="apply outputs: how the rows are sent and judged")
-# a REST connector connection's defaults for its calls
+# a connection's defaults for its calls (http: REST connectors only; policy.retry too)
 CONNECTION_GROUPS = MappingProxyType({
     "http": Field("object", fields={"base_url": _TEXT, "headers": _OBJECT,
                                     "params_encoding": Field("string", enum=("plain", "dotted")),
                                     "records": _OBJECT, "paginator": _OBJECT},
                   description="REST connectors: the defaults of every request (base_url, headers, ...)"),
-    "policy": Field("object", fields={"retry": _OBJECT, "rate_limit": _OBJECT},
-                    description="REST connectors: the default retry and rate limit of every request")})
+    "policy": Field("object", fields={"retry": _OBJECT, "rate_limit": RATE_LIMIT_FIELD},
+                    description="the default rate limit of the connection's calls and apply outputs; REST "
+                                "connectors: also the default retry of every request")})
 _ITEM_SECTIONS = ("steps", "outputs")
 _KIND_HINT = "a call (service, method, arguments) or an HTTP request (path, method, params, ...)"
 # an item's flat key (internal) -> where it is written

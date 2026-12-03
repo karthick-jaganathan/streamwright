@@ -30,21 +30,14 @@ import json
 from dataclasses import dataclass
 
 from streamwright.core.config.inputs import InputError, resolve_inputs
+from streamwright.core.http_service.errors import RequestError
 from streamwright.core.jobs.payload import PayloadError, input_rows, strict_json
 from streamwright.core.jobs.refs import resolve
 
-__all__ = ["BODY_KEYS", "Envelope", "RequestError", "read_envelope", "scope_key"]
+__all__ = ["BODY_KEYS", "Envelope", "read_envelope", "scope_key"]
 
 BODY_KEYS = ("set", "input", "options")
 OPTION_KEYS = ("async",)
-
-
-class RequestError(Exception):
-    """A request the service refuses: an HTTP status, an error code and a message safe to return."""
-
-    def __init__(self, status, code, message, headers=None):
-        super().__init__(message)
-        self.status, self.code, self.message, self.headers = status, code, message, dict(headers or {})
 
 
 @dataclass(frozen=True)

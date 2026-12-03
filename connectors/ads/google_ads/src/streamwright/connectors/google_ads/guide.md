@@ -267,6 +267,10 @@ runtime:
   state: {sqlite: state.db}
 ```
 
+A rejected row keeps Google's error name as its code (`EXPIRED_EVENT`) and, for `apply.error_rules`, its `category`
+(`conversion_upload_error`, `authorization_error`, ...) and `field` (`gclid`). The connector's own rule fails the batch at
+once on `authentication_error` or `authorization_error`; a job's rules come first.
+
 ```bash
 streamwright duckdb run conversions.yaml --set customer_id=123-456-7890 --input conversions.json --set validate_only=true
 ```

@@ -50,8 +50,8 @@ def entries(events, publishers, applier, outputs):
 def relay(state, lease, *, job_name, scope, publishers, applier, log):
     """
     Delivers the scope's unsettled outbox rows, batch by batch and output by output. Rows an apply output rejected
-    under on_row_error: fail make their batch fail (runtime.state.failed_job_policy decides what next: a retry sends
-    those rows again, abandon leaves them failed).
+    under on_row_error: fail (or past its error_threshold under continue) make their batch fail
+    (runtime.state.failed_job_policy decides what next: a retry sends those rows again, abandon leaves them failed).
     """
     groups = {}
     for row in state.list_pending_events(job_name, scope):

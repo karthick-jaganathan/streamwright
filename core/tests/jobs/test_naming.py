@@ -15,6 +15,7 @@
 # * limitations under the License.
 # **************************************************************************/
 
+
 import pytest
 
 from streamwright.core.jobs.naming import NamingError, parse_template, plan_names
@@ -47,3 +48,11 @@ def test_dates_layouts_constants_and_collisions():
     for bad in ("{c}/x.csv", "fixed.csv", "{nope}.csv", "{now:%T}"):
         with pytest.raises(NamingError):
             parse_template(bad, ["c"])
+
+
+def test_today_and_now_are_taken_in_the_batchs_time_zone_and_split_dates_are_not_converted():
+    template = parse_template("{today:%Y%m%d}_{now:%H%M%Z%z}_{day:%Y%m%d}.csv", ["day"])
+    names = plan_names(template, None, [(("x",), {"day": "2026-10-17"})], BATCH, "b1", timezone="Asia/Kolkata")
+    assert names == {("x",): "20261018_0529IST+0530_20261017.csv"}       # 23:59:30 UTC is 05:29 the next day in IST
+    assert plan_names(template, None, [(("x",), {"day": "2026-10-17"})], BATCH, "b1") == {
+        ("x",): "20261017_2359UTC+0000_20261017.csv"}

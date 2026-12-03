@@ -1,10 +1,28 @@
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://docs.streamwright.net/img/readme/logo-dark-mode.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://docs.streamwright.net/img/readme/logo.svg">
+    <img alt="StreamWright" src="https://docs.streamwright.net/img/readme/logo-tile.svg" height="92">
+  </picture>
+</div>
+<p align="center">
+  <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11+-blue.svg" alt="Python"></a>
+</p>
+<p align="center">
+  <a href="https://streamwright.net">streamwright.net</a>
+  ·
+  <a href="https://docs.streamwright.net/">Documentation</a>
+  ·
+  <a href="https://docs.streamwright.net/quickstart/">Quickstart</a>
+  ·
+  <a href="https://pypi.org/project/streamwright/">PyPI</a>
+</p>
+
 # StreamWright
 
 **Extract data from APIs, files and databases with YAML source configurations, shape it with SQL, and write it to
 files or a warehouse.**
-
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
 ## Overview
 
@@ -83,6 +101,8 @@ The layers, the `streamwright run` flow and the orchestration flow — with sequ
 core/          streamwright: the `streamwright` CLI, the runtime and streamwright validate
 connectors/<name>/        one distribution per connector, with its own tests and README
 examples/sources/        example source folders, validated in CI
+examples/<system>/       example jobs per system (DuckDBJob), validated in CI
+services/                example configs of the long-running processes: serve (REST API)
 docs/                  design documents (connector contract, source format) and the JSON Schemas
 tests/                 the core test suite
 ```

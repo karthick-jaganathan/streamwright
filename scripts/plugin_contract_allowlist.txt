@@ -16,7 +16,10 @@ core/src/streamwright/core/jobs/state/migrations/ddl.py:postgres
 core/src/streamwright/core/jobs/state/migrations/ddl.py:mysql
 core/src/streamwright/core/jobs/state/tables/base.py:postgres
 core/src/streamwright/core/jobs/state/tables/base.py:mysql
+core/src/streamwright/core/jobs/state/tables/cache.py:mysql
 core/src/streamwright/core/cli/commands/state.py:mysql
+# The console's state-store URLs (a short connect timeout for a PostgreSQL URL's driver), as jobs/state/url.py.
+core/src/streamwright/core/console/stores.py:postgres
 # Database lookups (spec.lookups type database) open the job's SQL connection through the state store's database
 # layer (its dialects and URLs), not through a connector.
 core/src/streamwright/core/jobs/lookups/providers.py:postgres
@@ -30,7 +33,17 @@ core/src/streamwright/core/outputs/warehouse.py:postgres
 core/src/streamwright/core/outputs/warehouse.py:s3
 core/src/streamwright/core/outputs/ducklake.py:postgres
 core/src/streamwright/core/outputs/ducklake.py:s3
+# serve downloads of a run's files on S3 (`via: url` pre-signs, `via: stream` reads): serve uses its own AWS access
+# (the environment's AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, else botocore's chain; stdlib SigV4), never the job's
+# connector or secrets. A platform feature of serve, as the DuckLake outputs on S3, not connector dispatch.
+core/src/streamwright/core/serve/downloads.py:s3
+core/src/streamwright/core/serve/downloads.py:aws_access_key_id
+core/src/streamwright/core/serve/downloads.py:aws_secret_access_key
 # Built-in Spark launchers: EMR stages artifacts and reads the remote manifest on S3 (platform, not connector).
 src/streamwright/spark/launchers/common.py:s3
 src/streamwright/spark/launchers/emr_ec2.py:s3
 src/streamwright/spark/launchers/s3_jobs.py:s3
+# The `files` lookup kind (spec.lookups type files: a listing of a connection's files) is a lookup type, as `database`
+# or `sql`, not a provider: its connection's connector is found by capability (its reader lists files).
+core/src/streamwright/core/jobs/lookups/providers.py:files
+core/src/streamwright/core/jobs/lookups/rules.py:files

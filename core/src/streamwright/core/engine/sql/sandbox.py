@@ -29,7 +29,6 @@ import duckdb
 from streamwright.core.engine.sql.tables import (
     _NAME,
     COLUMNS,
-    DENIED_FUNCTIONS,
     LIMITS,
     MAX_ROWS,
     TABLE_FUNCTIONS,
@@ -45,7 +44,7 @@ from streamwright.core.engine.sql.tables import (
 from streamwright.core.engine.sql.types import _decode, _plain
 from streamwright.core.runtime.logs.sql import logged
 from streamwright.core.runtime.templates import to_json
-from streamwright.core.sql.analysis import query_references
+from streamwright.core.sql.analysis import clear_proxy, denied_functions, query_references
 
 _IN = re.compile(rb"IN\b", re.I)  # the keyword IN, at the start of a token
 _PARAMETER = re.compile(rb"\$([A-Za-z_][A-Za-z0-9_]*)")  # a `$name` parameter, in a query's UTF-8 bytes
@@ -63,36 +62,43 @@ _SCALAR, _CAST, _BARE = "(SELECT CAST(%s AS %s))", "(CAST(%s AS %s))", "CAST(%s 
 class Sandbox:
     """
     The DuckDB of one run, locked down: in memory, spilling to a private temporary folder (removed by close()), with
-    the tables of the stream that runs (its requests and steps).
+    the tables of the stream that runs (its requests and steps) and the source's macros (core.sql.macros), which
+    its steps call by name.
     """
 
-    def __init__(self, timeout=TIMEOUT, max_rows=MAX_ROWS):
+    def __init__(self, timeout=TIMEOUT, max_rows=MAX_ROWS, macros=None, limits=None):
+        """`limits`: its threads and memory_limit over LIMITS (a source's or stream's `runtime`)."""
         self.duckdb = duckdb
         self.timeout = timeout
         self.max_rows = max_rows
         self.folder = tempfile.mkdtemp(prefix="streamwright-sql-")
         try:
-            # no files (DuckDB itself spills to the private folder), network or extensions, and no reading the
-            # Python objects of the calling code (replacement scans)
-            config = dict(LIMITS, enable_external_access=False, autoinstall_known_extensions=False,
-                          autoload_known_extensions=False, python_enable_replacements=False,
-                          temp_directory=self.folder)
+            # no files (DuckDB itself spills to the private folder), network, extensions or proxy credentials, and no
+            # reading the Python objects of the calling code (replacement scans)
+            config = dict(LIMITS, **dict(limits or {}), enable_external_access=False,
+                          autoinstall_known_extensions=False, autoload_known_extensions=False,
+                          python_enable_replacements=False, temp_directory=self.folder)
             # its setup, parse checks and DESCRIBEs run unlogged (_quiet): streamwright.sql shows the work on data
             self._quiet = duckdb.connect(":memory:", config=config)
             self.connection = logged(self._quiet, "transform")
         except Exception:
             shutil.rmtree(self.folder, ignore_errors=True)
             raise
-        self.denied = set(DENIED_FUNCTIONS) | {row[0] for row in self._quiet.execute(
-            "SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_type = 'macro' "
-            "AND regexp_matches(macro_definition, '\\b(select|from)\\b', 'i')").fetchall()}
+        self.denied = denied_functions(self._quiet)
         # the built-in views a query reaches without a schema (pg_settings, duckdb_tables, ...): no WITH query,
         # request or step can take their names, so a name the query may read is never one of them instead
         self.relations = {row[0].lower() for row in self._quiet.execute(
             "SELECT view_name FROM duckdb_views() WHERE schema_name IN ('main', 'pg_catalog') "
             "UNION SELECT table_name FROM duckdb_tables() WHERE schema_name IN ('main', 'pg_catalog')").fetchall()}
         self._quiet.execute("SET TimeZone = 'UTC'")  # timestamps with time zones are written in UTC
+        clear_proxy(self._quiet)
         self._quiet.execute("SET lock_configuration = true")
+        try:
+            if macros:                    # checked already (core.sql.macros), each a TEMP macro
+                macros.install(self._quiet)
+        except Exception:
+            self.close()
+            raise
 
     def close(self):
         try:

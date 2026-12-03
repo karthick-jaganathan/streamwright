@@ -84,12 +84,12 @@ def _params(row: Mapping[str, Any], static: Mapping[str, Any], skip: tuple[str, 
 
 
 def _rejection(error: ConnectorError) -> RowResult:
-    """A row Meta rejected: its Graph API error code and message."""
+    """A row Meta rejected: its Graph API error code and message, and the error's other fields (subcode, ...)."""
     cause = error.__cause__
     if not isinstance(cause, FacebookRequestError):
-        return RowResult.failed(None if error.code is None else str(error.code), str(error))
+        return RowResult.failed(None if error.code is None else str(error.code), str(error), error.details)
     code = cause.api_error_code()
-    return RowResult.failed(None if code is None else str(code), client.api_message(cause))
+    return RowResult.failed(None if code is None else str(code), client.api_message(cause), error.details)
 
 
 def _each(rows: Sequence[Mapping[str, Any]], send: Callable[[Mapping[str, Any]], Any],

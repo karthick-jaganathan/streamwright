@@ -31,8 +31,9 @@ from streamwright.core.jobs.runner import owner_id
 from streamwright.core.jobs.state.protocol import StateError
 from streamwright.core.jobs.state.url import open_url
 
-__all__ = ["batch_details", "cmd_change", "cmd_leases", "cmd_list", "cmd_purge", "cmd_show", "outbox_summary",
-           "public"]
+__all__ = ["batch_details", "change_store", "cmd_change", "cmd_forget_key", "cmd_keys", "cmd_leases", "cmd_list",
+           "cmd_purge", "cmd_show", "first_line", "outbox_summary", "public", "read_store", "state_store",
+           "write_table"]
 
 SUCCESS = 0
 FAILURE = 1
@@ -66,7 +67,7 @@ def outbox_summary(counts):
 # * batches
 # * -------
 
-def _store(args):
+def state_store(args):
     """The state database the arguments name, as it is (never created, never migrated); None after an error."""
     try:
         return open_url(args.url, schema=args.schema, existing=True)
@@ -75,7 +76,7 @@ def _store(args):
         return None
 
 
-def _read(store, work):
+def read_store(store, work):
     """`work()`, the database's own error (no such table, connection refused) said in one line."""
     try:
         return work()
@@ -85,18 +86,44 @@ def _read(store, work):
         return None
 
 
-def _first_line(text, limit=80):
+def change_store(store, action, work):
+    """
+    (True, `work()`) for a change of the state tables, once no migration is pending (it never changes tables a migration
+    is pending on); (False, None) after its refusal (StateError: not failed, held by a run, migrations pending, ...) or
+    the database's own error, either said in one line.
+    """
+    try:
+        store.prepare(migrate=False)
+        return True, work()
+    except StateError as exc:
+        sys.stderr.write("streamwright state %s: %s\n" % (action, exc))
+    except Exception as exc:  # the driver's error: its type varies with the database
+        sys.stderr.write("streamwright state %s: cannot change the state tables in %s: %s (run `streamwright state "
+                         "check` to see their migrations)\n" % (action, store.target, str(exc).split("\n", 1)[0]))
+    return False, None
+
+
+def _locked(store, job_name, tokens, work):
+    """`work(lease)` under the job's lease of `tokens`."""
+    lease = store.acquire_lease(job_name, owner_id(), _LEASE_SECONDS, tokens=tokens)
+    try:
+        return work(lease)
+    finally:
+        store.release_lease(lease)
+
+
+def first_line(text, limit=80):
     line = (text or "").strip().split("\n", 1)[0]
     return line if len(line) <= limit else line[:limit - 3] + "..."
 
 
 def cmd_list(args) -> int:
-    store = _store(args)
+    store = state_store(args)
     if store is None:
         return INVALID_INPUT
-    batches = _read(store, lambda: store.find_batches(job_name=args.job, scope=args.scope, status=args.status,
+    batches = read_store(store, lambda: store.find_batches(job_name=args.job, scope=args.scope, status=args.status,
                                                       request_id=args.request_id, limit=args.limit))
-    outbox = _read(store, lambda: _outbox_counts(store, batches or []))
+    outbox = read_store(store, lambda: _outbox_counts(store, batches or []))
     if batches is None or outbox is None:
         return FAILURE
     rows = [_listed(batch, outbox.get((batch["job_name"], batch["batch_id"]), {})) for batch in batches]
@@ -109,11 +136,15 @@ def cmd_list(args) -> int:
     columns = [("JOB", "job"), ("JOB_ID", "job_id"), ("STATUS", "status"), ("ATTEMPTS", "attempts"), ("SCOPE", "scope"),
                ("REQUEST_ID", "request_id"), ("UPDATED", "updated_at"), ("WRITTEN", "rows_written"),
                ("OUTBOX", "outbox"), ("ERROR", "error")]
-    cells = [[_cell(key, row[key]) for _, key in columns] for row in rows]
-    widths = [max(len(title), *(len(line[index]) for line in cells)) for index, (title, _) in enumerate(columns)]
-    for line in [[title for title, _ in columns], *cells]:
-        sys.stdout.write("  ".join(text.ljust(width) for text, width in zip(line, widths, strict=True)).rstrip() + "\n")
+    write_table([title for title, _ in columns], [[_cell(key, row[key]) for _, key in columns] for row in rows])
     return SUCCESS
+
+
+def write_table(titles, cells):
+    """Writes the rows of cells (text) under their titles, each column as wide as its widest cell."""
+    widths = [max(len(title), *(len(line[index]) for line in cells)) for index, title in enumerate(titles)]
+    for line in [titles, *cells]:
+        sys.stdout.write("  ".join(text.ljust(width) for text, width in zip(line, widths, strict=True)).rstrip() + "\n")
 
 
 def _outbox_counts(store, batches):
@@ -129,7 +160,7 @@ def _cell(key, value):
     if key == "outbox":
         return outbox_summary(value)
     if key == "error":
-        return _first_line(value)
+        return first_line(value)
     return "-" if value in (None, "") else str(value)
 
 
@@ -144,7 +175,7 @@ def _listed(batch, outbox):
 
 def _one_batch(store, args):
     """(the batch the job id names, None) or (None, exit code) after saying why."""
-    batches = _read(store, lambda: store.find_batches(job_name=args.job, batch_id=args.job_id, limit=2))
+    batches = read_store(store, lambda: store.find_batches(job_name=args.job, batch_id=args.job_id, limit=2))
     if batches is None:
         return None, FAILURE
     if not batches:
@@ -161,14 +192,14 @@ def cmd_show(args) -> int:
     if bool(args.job_id) == bool(args.request_id):
         sys.stderr.write("streamwright state show: give a JOB_ID or --request-id (one of them)\n")
         return INVALID_INPUT
-    store = _store(args)
+    store = state_store(args)
     if store is None:
         return INVALID_INPUT
     if args.job_id:
         batch, code = _one_batch(store, args)
         batches = [batch] if batch is not None else None
     else:
-        batches = _read(store, lambda: store.find_batches(job_name=args.job, request_id=args.request_id,
+        batches = read_store(store, lambda: store.find_batches(job_name=args.job, request_id=args.request_id,
                                                           limit=1000))
         code = FAILURE if batches is None else None
         if batches == []:
@@ -177,7 +208,7 @@ def cmd_show(args) -> int:
             code = FAILURE
     if code is not None:
         return code
-    shown = _read(store, lambda: [dict(batch_details(store, batch["job_name"], batch), job=batch["job_name"])
+    shown = read_store(store, lambda: [dict(batch_details(store, batch["job_name"], batch), job=batch["job_name"])
                                   for batch in reversed(batches)])     # a run's batches, oldest first
     if shown is None:
         return FAILURE
@@ -187,23 +218,19 @@ def cmd_show(args) -> int:
 
 def cmd_change(args) -> int:
     """retry, abandon, resend or skip one batch, under its lock tokens (refused while a run of its scope holds them)."""
-    store = _store(args)
+    store = state_store(args)
     if store is None:
         return INVALID_INPUT
     batch, code = _one_batch(store, args)
     if batch is None:
         return code
-    action, job_name = args.state_action, batch["job_name"]
-    try:
-        store.prepare(migrate=False)                       # never change tables a migration is pending on
-        lease = store.acquire_lease(job_name, owner_id(), _LEASE_SECONDS, tokens=batch_tokens(batch))
-        try:
-            sys.stdout.write(_settle(store, lease, batch, action, getattr(args, "output", None)) + "\n")
-        finally:
-            store.release_lease(lease)
-    except StateError as exc:                              # not failed, held by a run, migrations pending, ...
-        sys.stderr.write("streamwright state %s: %s\n" % (action, exc))
+    action = args.state_action
+    done, said = change_store(store, action, lambda: _locked(
+        store, batch["job_name"], batch_tokens(batch),
+        lambda lease: _settle(store, lease, batch, action, getattr(args, "output", None))))
+    if not done:
         return FAILURE
+    sys.stdout.write(said + "\n")
     return SUCCESS
 
 
@@ -221,36 +248,83 @@ def _settle(store, lease, batch, action, output):
     return "%s abandoned" % batch_id
 
 
-def cmd_leases(args) -> int:
-    store = _store(args)
+def cmd_forget_key(args) -> int:
+    """forget-key: a job key's finished batches stop holding it back, under their scope's lock tokens."""
+    store = state_store(args)
     if store is None:
         return INVALID_INPUT
-    leases = _read(store, lambda: store.list_leases(args.job))
+    scope = args.scope or ""
+    found = read_store(store, lambda: [store.find_batch_by_job_key(args.job, args.key, scope)])
+    if found is None:
+        return FAILURE
+    batch = found[0]
+    if batch is None:
+        sys.stderr.write("no batch of job %s%s has job key %r (see `streamwright state list`)\n" % (
+            args.job, " in scope %r" % scope if scope else "", args.key))
+        return FAILURE
+    done, forgotten = change_store(store, "forget-key", lambda: _locked(
+        store, args.job, batch_tokens(batch), lambda lease: store.forget_job_key(lease, args.key, scope)))
+    if not done:
+        return FAILURE
+    sys.stdout.write("%s: job key %r forgotten; the job's next run with it runs again\n" % (
+        ", ".join(forgotten), args.key))
+    return SUCCESS
+
+
+def cmd_keys(args) -> int:
+    store = state_store(args)
+    if store is None:
+        return INVALID_INPUT
+    keys = read_store(store, lambda: store.list_job_keys(args.job, scope=args.scope, limit=args.limit))
+    if keys is None:
+        return FAILURE
+    if args.json:
+        sys.stdout.write(json.dumps(keys, indent=2, default=str) + "\n")
+        return SUCCESS
+    for key in keys:
+        sys.stdout.write("%-40s %-5s %-32s %-36s kept until %s\n" % (
+            key["job_key"], key["status"], key["batch_id"], key["scope"] or "<job>", key["keep_until"] or "-"))
+    if not keys:
+        sys.stdout.write("no job key of %s%s\n" % (args.job, " in scope %r" % args.scope if args.scope else ""))
+    return SUCCESS
+
+
+def cmd_leases(args) -> int:
+    store = state_store(args)
+    if store is None:
+        return INVALID_INPUT
+    leases = read_store(store, lambda: store.list_leases(args.job))
     if leases is None:
         return FAILURE
     if args.json:
         sys.stdout.write(json.dumps(leases, indent=2, default=str) + "\n")
         return SUCCESS
-    for lease in leases:
-        sys.stdout.write("%-48s %-6s epoch=%-4s owner=%s until=%s\n" % (
-            lease["token"] or "<job>", "held" if lease["held"] else "free", lease["epoch"], lease["owner_id"],
+    for lease in leases:                         # a row lives while it is held: an expired one's run died
+        sys.stdout.write("%-48s %-7s epoch=%-4s owner=%s until=%s\n" % (
+            lease["token"] or "<job>", "held" if lease["held"] else "expired", lease["epoch"], lease["owner_id"],
             lease["expires_at"] or "-"))
     if not leases:
-        sys.stdout.write("no lease recorded for %s\n" % args.job)
+        sys.stdout.write("no lease of %s is held\n" % args.job)
     return SUCCESS
 
 
 def cmd_purge(args) -> int:
-    store = _store(args)
+    store = state_store(args)
     if store is None:
         return INVALID_INPUT
     age = args.older_than if args.older_than is not None else datetime.timedelta(days=30)
     cutoff = datetime.datetime.now(datetime.UTC) - age
-    try:
-        store.prepare(migrate=False)
-        purged = store.purge_batches(args.job, cutoff, scope=args.scope)
-    except StateError as exc:
-        sys.stderr.write("streamwright state purge: %s\n" % exc)
+    done, purged = change_store(store, "purge", lambda: store.purge_batches(args.job, cutoff, scope=args.scope))
+    if not done:
         return FAILURE
-    sys.stdout.write("purged %d batch(es) of %s\n" % (purged, args.job))
-    return SUCCESS
+    if args.scope is not None:
+        sys.stdout.write("purged %d batch(es) of %s\n" % (purged, args.job))
+        return SUCCESS
+    found = [change_store(store, "purge", purge) for purge in (
+        lambda: store.cache_purge(args.job, cutoff), lambda: store.purge_runs(args.job, cutoff),
+        lambda: store.purge_job_keys(args.job), lambda: store.purge_leases(args.job, cutoff))]
+    also = [text % count for text, (_, count) in zip(("%d cached answer(s)", "%d run(s)", "%d job key(s) past "
+                                                      "keep_job_keys", "%d expired lease row(s)"), found, strict=True)
+            if count]
+    sys.stdout.write("purged %d batch(es)%s of %s\n" % (purged, "".join(" and " + text for text in also), args.job))
+    return SUCCESS if all(done for done, _ in found) else FAILURE

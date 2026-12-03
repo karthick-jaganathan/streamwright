@@ -23,6 +23,7 @@ from types import MappingProxyType
 from streamwright.core.jobs import ingest
 from streamwright.core.jobs.apply.log import OUTPUT_LOG_FIELD
 from streamwright.core.jobs.apply.rules import check_apply, is_apply_output
+from streamwright.core.jobs.call_cache import CACHE_FIELD, cache_problems
 from streamwright.core.jobs.calls import call_problems, connection_problems, partition_dependencies, partition_problems
 from streamwright.core.jobs.check.findings import connections_of
 from streamwright.core.jobs.check.rules import (
@@ -53,15 +54,17 @@ from streamwright.core.jobs.grammar import (
     POLICY_FIELD,
     public_key,
 )
+from streamwright.core.jobs.inputs import TIMEZONE_FIELD
 from streamwright.core.jobs.locking import STATE_FIELDS
 from streamwright.core.jobs.log_labels import LOG_FIELD
-from streamwright.core.jobs.lookups.rules import FAN_OUT_FIELD, LOOKUPS_FIELD
+from streamwright.core.jobs.lookups.rules import FAN_OUT_FIELD, LOOKUPS_FIELD, WORK_FIELD
 from streamwright.core.jobs.payload import INPUT_FIELD, declared_input
 from streamwright.core.jobs.plan import item_dependencies
 from streamwright.core.jobs.policy import OUTPUT_POLICY_KEYS, STEP_POLICY_KEYS
 from streamwright.core.jobs.step_log import STEP_LOG_FIELD
 from streamwright.core.jobs.write_rules import MODES
 from streamwright.core.runtime import components
+from streamwright.core.sql.macros import check_macros
 
 __all__ = ["KIND", "DuckDBRules"]
 
@@ -69,9 +72,10 @@ KIND = "DuckDBJob"
 _TEXT = Field("string")
 FILE_NAME_HELP = (
     "file outputs: the file's name inside `path` (then a folder). Placeholders: {today} and {now}/{batch_ts}, the "
-    "batch's UTC date and time, with offsets and strftime formats ({today-1d:%Y%m%d}, {now+2h:%Y%m%d%H%M%S}; "
-    "offsets +/-N with s m h d w); {batch_id}; {seq}, the split's 5-digit number; and the split_by columns ({col}). "
-    "No '/', and at least one placeholder"
+    "batch's date and time in runtime.timezone (UTC by default), with offsets and strftime formats "
+    "({today-1d:%Y%m%d}, {now+2h:%Y%m%d%H%M%S}; offsets +/-N with s m h d w); {batch_id}; {run_id}, the run that "
+    "made the batch (streamwright serve: its run id, one file per request); {seq}, the split's 5-digit number; and "
+    "the split_by columns ({col}). No '/', and at least one placeholder"
 )
 
 
@@ -110,6 +114,7 @@ _STEP_FIELDS = MappingProxyType({
     "source": Field("string", description="a StreamWright source folder (relative to the job's folder)"),
     "stream": _TEXT, "config": Field("object"),
     "log": STEP_LOG_FIELD,
+    "cache": CACHE_FIELD,
 })
 _OUTPUT_FIELDS = MappingProxyType({
     "name": Field("string", required=True, pattern=NAME_PATTERN), "description": _TEXT,
@@ -130,6 +135,8 @@ _OUTPUT_FIELDS = MappingProxyType({
     "layout": Field("string", description="the subfolders of file_name's file under `path`; the placeholders of "
                                           "file_name, and '/', e.g. {today:%Y/%m} or client={client_id}"),
     "options": Field("object"),
+    "max_rows": Field("integer", minimum=1, description="response outputs (provider: response): the most rows "
+                                                         "returned (default 1000); more are counted, not returned"),
     "apply": APPLY_FIELD,
     "policy": POLICY_FIELD,
     "log": OUTPUT_LOG_FIELD,
@@ -137,6 +144,7 @@ _OUTPUT_FIELDS = MappingProxyType({
 _RUNTIME = _named(
     threads=Field("integer", minimum=1), memory_limit=_TEXT, temp_directory=_TEXT,
     timeout_seconds=Field("number", minimum=1, description="a batch is stopped (and fails) after this many seconds"),
+    timezone=TIMEZONE_FIELD,
     state=_named(connection=_TEXT, sqlite=Field("string", description="a SQLite file for the bookkeeping state"),
                  schema=Field("string", pattern=NAME_PATTERN), ttl_seconds=Field("integer", minimum=1),
                  **STATE_FIELDS),
@@ -158,14 +166,21 @@ class DuckDBRules(JobRules):
     kind = KIND
     reserved_names = RESERVED_NAMES | {RECORDS_TABLE}
     builtin_references = frozenset(["batch.id", "batch.ts"])
+    results_after_delivery = True
     step_reference_keys = frozenset(["path", "target_predicate", "replace_where"])
-    source_reference_keys = frozenset(["request", "arguments", "paginator", "async_job", "config"])
+    # rendered by the source engine: a call (and its `cache.key`) reads {{ partition.* }}, {{ today }}, ...
+    source_reference_keys = frozenset(["request", "arguments", "paginator", "async_job", "config", "cache"])
     step_kinds = STEP_KEYS
 
     def __init__(self, adapters, connectors=None):
         """`adapters`: {provider: DuckDBAdapter}; `connectors`: loadable source connector names (call steps)."""
         self.adapters = dict(adapters)
         self.connectors = set(connectors if connectors is not None else components.available())
+
+    @staticmethod
+    def macro_problems(paths, base_dir):
+        """The problems of the job's `macros:` files, made in a scratch DuckDB (core.sql.macros)."""
+        return check_macros(paths, base_dir)[1]
 
     # --- tables ---------------------------------------------------------------------------------------------
 
@@ -188,6 +203,10 @@ class DuckDBRules(JobRules):
             "name": Field("string", required=True, pattern=JOB_NAME_PATTERN),
             "description": _TEXT,
             "spec": _named(config=inputs, secrets=inputs, lookups=LOOKUPS_FIELD, input=INPUT_FIELD),
+            "fan_out": WORK_FIELD,
+            "macros": Field("array", min_items=1, items=Field("string"),
+                            description="The .sql files of CREATE MACRO statements its SQL calls by name, relative "
+                                        "to the job's folder"),
             "connections": Field("object", required=True, min_items=1, values=connection),
             "steps": Field("array", required=True, min_items=1, items=Field("object", fields=step_fields)),
             "outputs": Field("array", required=True, min_items=1, items=Field("object", fields=_OUTPUT_FIELDS)),
@@ -236,6 +255,7 @@ class DuckDBRules(JobRules):
                               False))
             if provider in self.connectors:
                 found.extend(call_problems(step, connections[step["connection"]]))
+                found.extend(cache_problems(step, connections[step["connection"]]))
         elif kind == CONSUME:
             found.extend(self._adapter(connections, step).check_message(step))
         elif kind == SOURCE and "stream" not in step:
@@ -278,6 +298,10 @@ class DuckDBRules(JobRules):
         adapter = self.adapters.get(connection["provider"])
         return adapter.write_target(connection) if adapter is not None else None
 
+    def returns_rows(self, connection):
+        adapter = self.adapters.get(connection.get("provider"))
+        return adapter is not None and adapter.returns_rows
+
     def check_apply(self, output, connection):
         if connection["provider"] in self.adapters or not is_apply_output(output, connection, self.connectors):
             return None
@@ -287,7 +311,8 @@ class DuckDBRules(JobRules):
         adapter = self.adapters.get(connection["provider"])
         kind = message_kind(output, {output.get("connection"): connection}, self.adapters)
         if kind is None:
-            if "mode" not in output:
+            target = adapter.write_target(connection) if adapter is not None else None
+            if "mode" not in output and (target is None or target.modes):
                 return [("missing-key", "a write output needs `mode` (append, overwrite, merge; files: overwrite, "
                                         "error)", False)]
             return None if "service" not in output and "method" not in output else [(

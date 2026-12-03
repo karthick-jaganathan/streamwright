@@ -1,0 +1,62 @@
+# /*************************************************************************
+# * Copyright 2026 Karthick Jaganathan
+# *
+# * Licensed under the Apache License, Version 2.0 (the "License");
+# * you may not use this file except in compliance with the License.
+# * You may obtain a copy of the License at
+# *
+# * https://www.apache.org/licenses/LICENSE-2.0
+# *
+# * Unless required by applicable law or agreed to in writing, software
+# * distributed under the License is distributed on an "AS IS" BASIS,
+# * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# * See the License for the specific language governing permissions and
+# * limitations under the License.
+# **************************************************************************/
+
+# The Google Ads job entries of serve.yaml (`include: [networks/*.yaml]`): paths are relative to this file, and the
+# callers (principals) are serve.yaml's API keys.
+
+jobs:
+  # reads and creates that may queue behind each other
+  google_ads.conversion_actions.create: &write
+    manifest: ../../../examples/google_ads/jobs/conversion_actions/create.yaml
+    principals: [ops]
+    set:
+      login_customer_id: {from_claim: manager_id}     # never from the request body
+    server_options: {apply_state_migrations: true}
+    limits: {concurrency: 2, rate: {requests: 60, per: 1m}, timeout: 10m, wait_seconds: 60}
+    on_busy: reject                                   # one run per account at once: 409 for another
+
+  google_ads.campaigns.create:                        # result.responses.campaigns: created, failed or skipped
+    <<: *write
+    manifest: ../../../examples/google_ads/jobs/campaigns/create.yaml
+
+  google_ads.campaigns.update:
+    <<: *write
+    manifest: ../../../examples/google_ads/jobs/campaigns/update.yaml
+
+  google_ads.conversions.upload:
+    <<: *write
+    manifest: ../../../examples/google_ads/jobs/conversions/upload.yaml
+    payload: {max_bytes: 5MB}                         # up to the job's spec.input max_rows per request
+
+  # a quick read: its rows come back in the run (result.responses.campaigns)
+  google_ads.campaigns.list:
+    manifest: ../../../examples/google_ads/jobs/campaigns/list.yaml
+    principals: [ops]
+    set:
+      login_customer_id: {from_claim: manager_id}
+    limits: {concurrency: 8, rate: {requests: 120, per: 1m}, timeout: 1m, wait_seconds: 20}
+
+  # a large read: 202 at once, poll the run, then download its file (result.downloads.keywords_export)
+  google_ads.keywords.performance:
+    manifest: ../../../examples/google_ads/jobs/keywords/performance.yaml
+    principals: [ops]
+    set:
+      login_customer_id: {from_claim: manager_id}
+    limits: {concurrency: 2, timeout: 30m, wait_seconds: 0}
+    downloads:
+      outputs: [keywords_export]
+      via: stream                                     # serve sends the file; on S3, `via: url` (a pre-signed URL)
+      available_for: 24h

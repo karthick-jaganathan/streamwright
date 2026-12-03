@@ -127,5 +127,5 @@ outputs:
 
 runtime:
   state:
-    sqlite: ../../.streamwright/google_data_manager_audiences_ingest.state.db
+    sqlite: state.db
     scope: "user_list:{{ config.user_list_id }}"

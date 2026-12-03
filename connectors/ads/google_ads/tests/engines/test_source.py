@@ -310,7 +310,7 @@ def run(source, config=None, streams=None, sleeps=None):
 def test_the_google_ads_example_runs_end_to_end(google, capsys, monkeypatch):
     for name, value in SECRETS.items():
         monkeypatch.setenv("STREAMWRIGHT_SECRET_" + name.upper(), value)
-    today = datetime.date.today()
+    today = datetime.datetime.now(datetime.UTC).date()
     ads = google.services["GoogleAdsService"]
 
     def performance(customer, query):

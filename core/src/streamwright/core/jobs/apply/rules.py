@@ -27,7 +27,12 @@ declare and how it is checked, for every job engine.
         arguments: {customer_id: "{{ config.customer_id }}"}
       apply:
         chunk_size: 2000                      # rows per call (default and maximum: the operation's max_chunk)
-        on_row_error: fail                    # fail | continue: a rejected row stops the run (exit 1) or is recorded
+        on_row_error: fail                    # fail | continue: a rejected row no error rule matches stops the run
+                                              # (exit 1) or is recorded
+        error_threshold: 5%                   # rows let through (continue), a number or a share of the rows not
+                                              # ignored: above it the batch fails (default: no limit)
+        error_rules:                          # what a rejected row means; the first match wins (runtime.error_rules)
+          - {tag: click_too_old, match: {code: [EXPIRED_EVENT, TOO_RECENT_EVENT]}, then: ignore}
         nulls: error                          # error | skip_field | clear: a NULL field fails its row, is left out,
                                               # or clears the field
         on_unknown: hold                      # hold | reconcile: a call cut short of a non-idempotent operation
@@ -47,8 +52,9 @@ The checks run on the engines' internal (flat) shape (streamwright.core.jobs.gra
 """
 
 import dataclasses
+import re
 
-from streamwright.core.jobs.apply.http_send import sends_chunk
+from streamwright.core.jobs.apply.http_send import HTTP_STATUS, sends_chunk
 from streamwright.core.jobs.grammar import APPLY_FIELD, NULLS, ON_ROW_ERROR, ON_UNKNOWN, public_key
 from streamwright.core.jobs.policy import APPLY_POLICY_KEYS
 from streamwright.core.jobs.refs import references, walk_strings
@@ -56,16 +62,51 @@ from streamwright.core.runtime import components
 from streamwright.core.runtime.apply import APPLY_CAPABILITIES
 from streamwright.core.runtime.contract import OperationKind
 from streamwright.core.runtime.contract_validation import check_arguments
+from streamwright.core.runtime.error_rules import rule_problems
 from streamwright.core.runtime.operations.http import IDEMPOTENT_METHODS, SEND
 
 __all__ = ["APPLY_FIELD", "APPLY_OUTPUT_KEYS", "APPLY_POLICY_KEYS", "DEFAULT_APPLY_ROWS", "NULLS", "ON_ROW_ERROR",
-           "ON_UNKNOWN", "REQUEST", "apply_operation", "check_apply", "is_apply_output"]
+           "ON_UNKNOWN", "REQUEST", "apply_operation", "check_apply", "is_apply_output", "threshold_share"]
 
 DEFAULT_APPLY_ROWS = 100_000                 # runtime.limits.apply_rows: the most rows one apply output sends per batch
 REQUEST = "request"                          # an output's request (its `operation:` with a path), internal shape
 APPLY_OUTPUT_KEYS = frozenset(("name", "description", "connection", "step", "sql", "service", "method", "arguments",
-                               REQUEST, "chunk_size", "on_row_error", "nulls", "on_unknown", "allow_remove", "log",
-                               *APPLY_POLICY_KEYS))
+                               REQUEST, "chunk_size", "on_row_error", "error_threshold", "error_rules", "nulls",
+                               "on_unknown", "allow_remove", "log", *APPLY_POLICY_KEYS))
+_SHARE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)%$")
+
+
+def threshold_share(threshold):
+    """An error_threshold's share of the rows, in percent ("5%" -> 5.0); None for a number of rows (or no share)."""
+    found = _SHARE.match(threshold) if isinstance(threshold, str) else None
+    return float(found.group(1)) if found else None
+
+
+def _threshold_problems(item):
+    if "error_threshold" not in item:
+        return []
+    threshold = item["error_threshold"]
+    rows = isinstance(threshold, int) and not isinstance(threshold, bool) and threshold >= 0
+    share = threshold_share(threshold)
+    if not rows and (share is None or share > 100):
+        return [("bad-value", "error_threshold is a number of rows (0 or more) or a share of the rows like 5%", False)]
+    rules = item.get("error_rules") if isinstance(item.get("error_rules"), list) else []
+    if item.get("on_row_error", "fail") != "continue" and not any(
+            isinstance(rule, dict) and rule.get("then") == "continue" for rule in rules):
+        return [("bad-value", "error_threshold: no rejected row is let through (on_row_error: fail and no error rule "
+                              "with then: continue), so it never applies", True)]
+    return []
+
+
+def _error_rules_problems(item, definition):
+    rules = item.get("error_rules")
+    if rules is None:
+        return []
+    if not isinstance(rules, list):
+        return [("bad-value", "error_rules is a list of rules {tag, match, then}", False)]
+    fields = (*definition.error_fields, *((HTTP_STATUS,) if REQUEST in item else ()))   # a request's own field
+    return [("bad-value", problem, False) for index, rule in enumerate(rules)
+            for problem in rule_problems(rule, fields, "error_rules[%d]" % index)]
 
 
 def _definition(provider):
@@ -154,7 +195,8 @@ def check_apply(item, connection):
         found.append(("bad-value", "chunk_size is an integer from 1 to %d (%s's max_chunk)" % (
             operation.max_chunk, operation.name), False))
     found += (_choice(item, "on_row_error", ON_ROW_ERROR) + _choice(item, "nulls", NULLS)
-              + _choice(item, "on_unknown", ON_UNKNOWN))
+              + _choice(item, "on_unknown", ON_UNKNOWN) + _threshold_problems(item)
+              + _error_rules_problems(item, definition))
     if "allow_remove" in item and not isinstance(item["allow_remove"], bool):
         found.append(("bad-value", "allow_remove is true or false", False))
     elif item.get("allow_remove") and not operation.destructive_actions:

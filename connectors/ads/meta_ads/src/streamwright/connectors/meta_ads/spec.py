@@ -96,6 +96,10 @@ CONNECTOR = ConnectorDefinition(
     validator="streamwright.connectors.meta_ads.client:validate_connection",
     # Graph API error codes worth retrying (throttling, temporary errors); a stream's `retry.codes` replace them
     retry_codes=(1, 2, 4, 17, 32, 341, 613, 80000, 80001, 80002, 80003, 80004, 80005, 80006, 80008, 80009, 80014),
+    # a rejected row's error beyond its Graph API code and message (client.translate_error): what error rules may
+    # match; and the rule a job's own rules come before: a bad token (190) or no permission (10, 200) fails every row
+    error_fields=("subcode", "type", "title", "http_status", "fbtrace_id"),
+    error_rules=({"tag": "no_access", "match": {"code": [10, 190, 200]}, "then": "fail"},),
     surface="streamwright.connectors.meta_ads.client:surface",
     describe_type="streamwright.connectors.meta_ads.type_info:describe_type",
     loggers=("urllib3",)  # facebook_business sends its requests through requests/urllib3,

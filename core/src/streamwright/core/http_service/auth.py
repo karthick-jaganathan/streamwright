@@ -36,9 +36,9 @@ from typing import Any
 
 import jwt
 
-from streamwright.core.serve.envelope import RequestError
+from streamwright.core.http_service.errors import RequestError
 
-__all__ = ["ANONYMOUS", "JWT_ALGORITHMS", "Authenticator", "Principal"]
+__all__ = ["ANONYMOUS", "JWT_ALGORITHMS", "LEEWAY_SECONDS", "Authenticator", "Principal", "key_algorithms"]
 
 JWT_ALGORITHMS = ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA")
 _RSA_ALGORITHMS = JWT_ALGORITHMS[:6]
@@ -103,7 +103,7 @@ class Authenticator:
         settings = self.service.jwt
         try:
             key = self._jwks.get_signing_key_from_jwt(token)
-            claims = jwt.decode(token, key.key, algorithms=_algorithms(key), audience=settings.audience,
+            claims = jwt.decode(token, key.key, algorithms=key_algorithms(key), audience=settings.audience,
                                 issuer=settings.issuer, leeway=LEEWAY_SECONDS,
                                 options={"require": ["exp", "iss", "aud", "sub"]})
         except Exception:                         # a bad token, a key it does not fit, an unreachable JWKS: 401
@@ -114,7 +114,7 @@ class Authenticator:
         return Principal("jwt", subject, MappingProxyType(dict(claims)))
 
 
-def _algorithms(key):
+def key_algorithms(key):
     """The algorithms a JWKS key (PyJWK) verifies: an RSA key's RS* and PS*; any other key's own (EC: its curve's)."""
     named = _RSA_ALGORITHMS if key.key_type == "RSA" else (key.algorithm_name,)
     return [name for name in named if name in JWT_ALGORITHMS]

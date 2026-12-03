@@ -199,5 +199,5 @@ outputs:
 
 runtime:
   state:
-    sqlite: ../../.streamwright/google_data_manager_conversions_by_action_name.state.db
+    sqlite: state.db
     scope: "account:{{ config.operating_account }}"

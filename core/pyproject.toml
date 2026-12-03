@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "streamwright"
-version = "0.2.0"
+version = "0.3.0"
 description = "Declarative data connectors — pull from APIs, files and databases with YAML, shape with SQL, write anywhere."
 readme = "README.md"
 license = "Apache-2.0"
@@ -77,4 +77,4 @@ namespaces = true
 "streamwright.core" = ["py.typed"]
 "streamwright.core.sdk" = ["py.typed"]
 "streamwright.core.jobs.duckdb" = ["guide.md"]
-"streamwright.core.serve" = ["systemd/*.service", "systemd/*.timer", "systemd/*.env"]
+"streamwright.core.serve" = ["guide.md", "systemd/*.service", "systemd/*.timer", "systemd/*.env"]

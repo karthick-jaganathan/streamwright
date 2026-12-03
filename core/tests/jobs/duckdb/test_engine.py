@@ -17,10 +17,12 @@
 
 """DuckDBJob runs through the shared Runner: state in the job's own catalog, replay, job keys, limits, redaction."""
 
+import datetime
 import io
 import logging
 import os
 import sqlite3
+import zoneinfo
 from types import MappingProxyType
 
 import duckdb
@@ -50,11 +52,14 @@ def _overlay(tmp_path, **runtime):
 
 
 def test_the_example_runs_twice_with_its_state_in_its_own_warehouse(tmp_path):
-    for expected in ("files_orders_sync-00000001", "files_orders_sync-00000002"):
+    seen = []
+    for _ in range(2):
         result = run_job(EXAMPLE, overlays=[_overlay(tmp_path)], config={"min_amount_usd": "20"})
         assert result.exit_code == 0, result.error
-        assert result.batches == [expected]
+        assert len(result.batches) == 1 and result.batches[0].startswith("files_orders_sync-")
         assert result.outputs == {"warehouse_fact_orders": 5, "country_lake_export": 5}
+        seen.extend(result.batches)
+    assert seen[0] < seen[1]                                               # the job's numbers only grow
     with duckdb.connect(str(tmp_path / "wh.duckdb"), read_only=True) as con:
         assert con.execute("SELECT count(*) FROM main.fact_orders").fetchall() == [(5,)]
         assert con.execute("SELECT status FROM streamwright.sw_jobs ORDER BY sequence").fetchall() == [
@@ -90,9 +95,54 @@ def test_a_retry_skips_outputs_that_have_a_receipt(tmp_path):
 def test_a_job_key_runs_once(tmp_path):
     job = _two_outputs(tmp_path, False)
     job["runtime"]["state"]["job_key"] = "2026-11-01"
-    assert run_job(job).batches == ["replay-00000001"]
+    assert len(run_job(job).batches) == 1
     again = run_job(job)
     assert again.exit_code == 0 and again.batches == []
+
+
+def test_a_sql_step_reads_a_database_connection_it_names_as_a_catalog(tmp_path):
+    with duckdb.connect(str(tmp_path / "wh.duckdb")) as con:
+        con.execute("CREATE TABLE orders AS SELECT 1 AS id, 9.5 AS amount")
+    job = {"kind": "DuckDBJob", "name": "catalogs",
+           "connections": {"wh": {"provider": "duckdb", "path": str(tmp_path / "wh.duckdb")},
+                           "out": {"provider": "duckdb", "path": str(tmp_path / "out.duckdb")}},
+           "steps": [{"name": "big", "sql": "SELECT o.* FROM wh.main.orders AS o"}],     # no step names wh
+           "outputs": [{"name": "o", "connection": "out", "step": "big", "table": "copied", "mode": "overwrite"}],
+           "runtime": {"state": {"sqlite": str(tmp_path / "state.db"), "apply_migrations": True}}}
+    result = run_job(job)
+    assert result.exit_code == 0 and result.outputs == {"o": 1}, result.error
+
+
+def test_batch_id_and_ts_are_quoted_literals_in_the_sql_of_steps_and_outputs(tmp_path):
+    job = {"kind": "DuckDBJob", "name": "stamped",
+           "connections": {"out": {"provider": "duckdb", "path": str(tmp_path / "out.duckdb")}},
+           "steps": [{"name": "s", "sql": "SELECT {{ batch.id }} AS id"}],
+           "outputs": [{"name": "o", "connection": "out", "table": "t", "mode": "overwrite",
+                        "sql": "SELECT id, {{batch.ts}}::TIMESTAMPTZ IS NOT NULL AS stamped FROM s"}],
+           "runtime": {"state": {"sqlite": str(tmp_path / "state.db"), "apply_migrations": True}}}
+    result = run_job(job)
+    assert result.exit_code == 0
+    with duckdb.connect(str(tmp_path / "out.duckdb")) as con:
+        assert con.execute("SELECT * FROM t").fetchall() == [(result.batches[0], True)]
+
+
+@pytest.mark.parametrize("zone", ["Pacific/Kiritimati", "Pacific/Pago_Pago"])     # 25 hours apart
+def test_runtime_timezone_may_take_a_config_input_so_each_run_has_its_own_day(tmp_path, zone):
+    job = {"kind": "DuckDBJob", "name": "zoned",
+           "spec": {"config": {"tz": {"type": "string", "default": "UTC"},
+                               "day": {"type": "date", "default": "today"}}},
+           "connections": {"out": {"provider": "duckdb", "path": str(tmp_path / "out.duckdb")}},
+           "steps": [{"name": "s", "sql": "SELECT '{{ config.day }}' AS day, current_setting('TimeZone') AS zone"}],
+           "outputs": [{"name": "o", "connection": "out", "step": "s", "table": "t", "mode": "overwrite"}],
+           "runtime": {"timezone": "{{ config.tz }}",
+                       "state": {"sqlite": str(tmp_path / "state.db"), "apply_migrations": True}}}
+    today = datetime.datetime.now(zoneinfo.ZoneInfo(zone)).date().isoformat()
+    assert run_job(job, config={"tz": zone}).exit_code == 0
+    with duckdb.connect(str(tmp_path / "out.duckdb")) as con:
+        assert con.execute("SELECT * FROM t").fetchall() == [(today, zone)]
+    job["spec"]["config"]["tz"]["type"] = "integer"
+    with pytest.raises(JobInvalidError, match=r"runtime\.timezone: expected text"):
+        run_job(job, config={"tz": 1})
 
 
 def test_the_timeout_stops_the_run_and_fails_the_batch(tmp_path):
@@ -216,9 +266,9 @@ def test_engine_itemized_multi_resource_disjoint_runs_concurrently(tmp_path):
     assert result.exit_code == 0
     assert result.outputs == {"o": 1}
 
-    # Overlapping accounts 2 and 5 should fail under policy "fail"
+    # Overlapping accounts 2 and 5: busy under policy "fail" (exit 75, run it again later)
     result_conflict = run_job(job, config={"client": "clientA", "accounts": "2,5"})
-    assert result_conflict.exit_code == 1
+    assert result_conflict.exit_code == 75 and result_conflict.lease_held
     assert "lease is held" in result_conflict.error
 
     store.release_lease(lease_1_2)

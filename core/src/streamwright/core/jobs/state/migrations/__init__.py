@@ -17,6 +17,6 @@
 
 """StreamWright database migration engine and version registry."""
 
-from streamwright.core.jobs.state.migrations.runner import MigrationRunner
+from streamwright.core.jobs.state.migrations.runner import STATE, MigrationRunner, TableFamily
 
-__all__ = ["MigrationRunner"]
+__all__ = ["STATE", "MigrationRunner", "TableFamily"]

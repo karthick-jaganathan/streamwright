@@ -25,13 +25,20 @@ serialized in a JSON string. field: a dot path (`credentials.clientId`), list in
 and goes on.
 """
 
+import datetime
+import decimal
 import json
 import re
+import uuid
 
-__all__ = ["FORMATS", "LookupValueError", "extract", "parse_output", "text_value"]
+__all__ = ["FORMATS", "LookupFailedError", "LookupValueError", "extract", "parse_output", "text_value"]
 
 FORMATS = ("auto", "text", "json", "json_string")
 _INDEX = re.compile(r"\[(\d+)\]")
+
+
+class LookupFailedError(RuntimeError):
+    """A lookup could not get its value (the run, or this account's pass, fails)."""
 
 
 class LookupValueError(ValueError):
@@ -96,8 +103,10 @@ def text_value(value, what):
         raise LookupValueError("%s is empty (null)" % what)
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (int, float, str)):
+    if isinstance(value, (int, float, str, decimal.Decimal, uuid.UUID)):
         return str(value)
+    if isinstance(value, (datetime.date, datetime.time)):           # datetimes too: ISO 8601
+        return value.isoformat()
     if isinstance(value, (bytes, bytearray)):
         return value.decode("utf-8")
     raise LookupValueError("%s is a%s %s: name a field inside it" % (

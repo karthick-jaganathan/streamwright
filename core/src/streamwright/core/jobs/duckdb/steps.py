@@ -43,7 +43,15 @@ import os
 from types import MappingProxyType
 
 from streamwright.core.engine.runner import SourceRunner
-from streamwright.core.jobs.calls import ephemeral_source, partition_scopes, record_value, source_records, source_step
+from streamwright.core.jobs.call_cache import cached_records
+from streamwright.core.jobs.calls import (
+    batch_time,
+    ephemeral_source,
+    partition_scopes,
+    record_value,
+    source_records,
+    source_step,
+)
 from streamwright.core.jobs.refs import decode_value, encode_value
 from streamwright.core.jobs.step_log import LOG_KEY
 from streamwright.core.sql.quote import quote_ident, quote_literal
@@ -71,7 +79,7 @@ STEP_KEYS = MappingProxyType({
     SQL: (*_COMMON, "sql", "materialize"),
     READ: (*_COMMON, "connection", "read", "materialize"),
     CALL: (*_COMMON, "connection", "service", "method", "arguments", "request", "paginator", "async_job", "retry",
-           "rate_limit", "partitions", "sql"),
+           "rate_limit", "partitions", "sql", "cache"),
     SOURCE: (*_COMMON, "source", "stream", "config", "partitions", "sql"),
     CONSUME: (*_COMMON, "connection", "service", "method", "arguments", "sql", "materialize"),
 })
@@ -128,7 +136,7 @@ def _create(con, name, sql, materialize):
 
 
 def _build_sql(run, step, kind):
-    _create(run.session.con, step["name"], step["sql"], step.get("materialize", "view"))
+    _create(run.session.con, step["name"], run.sql(step["sql"]), step.get("materialize", "view"))
 
 
 def _build_read(run, step, kind):
@@ -140,7 +148,7 @@ def _build_records(run, step, kind):
 
 
 def _build_consume(run, step, kind):
-    _create(run.session.con, step["name"], step.get("sql") or "SELECT * FROM %s" % MESSAGES_TABLE,
+    _create(run.session.con, step["name"], run.sql(step.get("sql") or "SELECT * FROM %s" % MESSAGES_TABLE),
             step.get("materialize", "view"))
 
 
@@ -196,20 +204,26 @@ def _collect(run, step, kind):
     if kind == SOURCE:
         source, plan, run.record_columns = source_step(_source_path(run, step), step.get("stream"))
         yield from source_records(step, source, plan, _scopes(run, step), carry=run.carry, secrets=run.secrets,
-                                  allowed_connectors=run.allowed_connectors, error=StepError)
+                                  allowed_connectors=run.allowed_connectors, error=StepError, batch=run.batch)
         return
     # a call step's scope is a stream partition (bookmarked per partition already): its scopes share one state
     carry_key = "bookmarks:%s" % step["name"]
-    for scope in _scopes(run, step):
-        connection = run.declared_connections[step["connection"]]
+    connection = run.declared_connections[step["connection"]]
+
+    def produce(scope):
         runner = SourceRunner(ephemeral_source(step, connection, scope), run.config, run.secrets,
-                              allowed_connectors=run.allowed_connectors)
+                              allowed_connectors=run.allowed_connectors, **batch_time(run.batch))
         collected = runner.collect(step["name"], state=run.carry.get(carry_key))
         for _, record in collected:
             yield record_value(record)
         if collected.partial:
             raise StepError("step %s: stream %s was loaded partially" % (step["name"], step["name"]))
         run.carry[carry_key] = collected.state
+
+    for scope in _scopes(run, step):
+        yield from cached_records(step, scope, lambda scope=scope: produce(scope), job_name=run.batch.job_name,
+                                  connection=connection, config=run.config, secrets=run.secrets, batch=run.batch,
+                                  store=run.state)
 
 
 def _load_records(run, step, records, batch_size=_INSERT_BATCH):
@@ -224,7 +238,7 @@ def _load_records(run, step, records, batch_size=_INSERT_BATCH):
         if step.get("sql"):
             con.execute("CREATE OR REPLACE TEMP VIEW %s AS SELECT record FROM %s" % (quote_ident(RECORDS_TABLE), raw))
             try:
-                _create(con, name, step["sql"], "table")
+                _create(con, name, run.sql(step["sql"]), "table")
             finally:
                 con.execute("DROP VIEW IF EXISTS %s" % quote_ident(RECORDS_TABLE))
         else:

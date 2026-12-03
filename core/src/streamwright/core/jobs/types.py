@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 __all__ = [
+    "BUSY_EXIT",
     "CONTRACT_VERSION",
     "ERROR_TEXT_LIMIT",
     "BatchContext",
@@ -44,17 +45,26 @@ __all__ = [
 
 CONTRACT_VERSION = "1"
 ERROR_TEXT_LIMIT = 2000                              # the longest error text the state store keeps
+BUSY_EXIT = 75                                      # EX_TEMPFAIL: another run holds its lease; try later
 
 
 @dataclass(frozen=True)
 class Lease:
-    """A job's exclusive lease; every state write carries it and is rejected when `epoch` is no longer current."""
+    """
+    The rows a run holds (its lease and lock tokens): every state write carries it and is rejected once a token's row
+    is no longer held by `owner_id` at that token's epoch (`epochs`; `epoch`, the take's, for a token not in it).
+    """
     job_name: str
     owner_id: str
     epoch: int
     expires_at: str                                  # ISO-8601 UTC, computed by the database clock
     tokens: tuple[str, ...] = ("",)                 # The explicitly held resource tokens
     pruned_tokens: tuple[str, ...] = ()             # Tokens pruned due to conflict under prune policy
+    epochs: Mapping[str, int] = field(default_factory=dict, compare=False)   # a token's epoch, when it differs
+
+    def epoch_of(self, token):
+        """The epoch `token`'s row carries while this lease holds it."""
+        return self.epochs.get(token, self.epoch)
 
 
 @dataclass(frozen=True)
@@ -125,6 +135,8 @@ class BatchContext:
     store_identity: str                              # stable id of the state store that issued the sequence
     engine_metadata: Mapping[str, Any] = field(default_factory=dict)
     scope: str = ""                                  # runtime.state.scope; batches and sequences are per scope
+    run_id: str = ""                                 # the run that made the batch ({run_id}), pinned in its manifest
+    timezone: str = "UTC"                            # runtime.timezone when the batch was made (dates in paths, names)
 
     def transaction_app_id(self, output_name):
         """The idempotency key of an output's table commits (Delta txn appId): job, output, store and scope."""

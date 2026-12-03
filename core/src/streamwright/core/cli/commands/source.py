@@ -17,30 +17,43 @@
 
 """
 `streamwright run`: preparation, execution and reporting of a source run (RunCommand), and the run with its
-metrics, summary and output handling (run).
+metrics, summary and output handling (run). What the run is given is read by source_inputs; its state store is
+source_store's.
 """
 
 import datetime
-import json
 import logging
 import os
-import zoneinfo
 
 import yaml
 
-from streamwright.core.config import loader
-from streamwright.core.config.inputs import (
-    InputError,
-    read_config_file,
-    read_values_file,
-    resolve_inputs,
-    secrets_from_env,
+from streamwright.core.cli.commands.source_inputs import (
+    file_names,
+    given_config,
+    load_state,
+    looked_up,
+    provided_secrets,
+    resolve_config_and_secrets,
+    selection,
+    written_source,
 )
+from streamwright.core.cli.commands.source_store import StoreError, open_source_store
+from streamwright.core.cli.log_options import run_log_settings
+from streamwright.core.config import loader
+from streamwright.core.config.inputs import InputError
+from streamwright.core.config.job_view import has_store
+from streamwright.core.config.timezones import resolve_timezone, timezone_info
 from streamwright.core.engine import sql
 from streamwright.core.engine.runner import SourceRunner
+from streamwright.core.jobs.lookups import LookupFailedError
+from streamwright.core.jobs.run_logs import RunLog, run_command
+from streamwright.core.jobs.state import LeaseHeldError
+from streamwright.core.jobs.types import BUSY_EXIT
 from streamwright.core.net.http import Redactor
-from streamwright.core.outputs.output import FILE_FORMATS, FILE_NAME_OUTPUTS, export_files, open_output
+from streamwright.core.net.policies import shared_limiters
+from streamwright.core.outputs.output import open_output
 from streamwright.core.runtime import components, logs
+from streamwright.core.runtime.logs.context import new_request_id
 from streamwright.core.validation import engine, schema
 
 LOG = logging.getLogger("streamwright.source")
@@ -50,14 +63,21 @@ class RunCommand:
     def __init__(self, args, fail):
         self.args = args
         self.fail = fail
+        self.started = None                        # when the run started, and the source's time zone: dates in
+        self.timezone = None                       # file read paths
+        self.layout = self.base_dir = None         # the source's files and folder (relative paths of runtime.state)
+        self.run_id = getattr(args, "request_id", None) or new_request_id()    # in its log lines and run history
+        self.created_at = datetime.datetime.now(datetime.UTC)                  # its start, in its run history
+        self.run_log = None                        # its own log file (--log-dir), a job run's (jobs.run_logs)
 
     def prepare(self):
         """Validate and compile once before any output is opened or request is made."""
         try:
-            layout = loader.find_source(self.args.source)
+            layout = self.layout = loader.find_source(self.args.source)
         except loader.SourceFilesError as exc:
             self.fail("%s", exc)
             return None
+        self.base_dir = os.path.dirname(os.path.abspath(layout.source_file))
         name = layout.stream_of(self.args.source)
         if os.path.isfile(self.args.source) and name is not None:
             self.fail("%s is a stream of the source folder %s; run the folder: streamwright run %s --stream %s",
@@ -86,9 +106,11 @@ class RunCommand:
 
     def execute(self, source, config, secrets, *, state, output, today, redact, metrics, selected, plan):
         """Execute the already compiled plan; output commit is owned by the caller."""
-        runner = SourceRunner(source, config, secrets, state=state, output=output, today=today, redact=redact,
-                              allowed_connectors=self.args.allowed_connectors, metrics=metrics, plan=plan)
-        runner.run(selected)
+        with shared_limiters():                     # rate limits with the same shared_by: one limiter for the run
+            runner = SourceRunner(source, config, secrets, state=state, output=output, today=today, redact=redact,
+                                  allowed_connectors=self.args.allowed_connectors, metrics=metrics, plan=plan,
+                                  run_ts=self.started, timezone=self.timezone)
+            runner.run(selected)
 
     def report(self, output):
         """Report completed output metadata, preserving the run's original error on failure."""
@@ -107,24 +129,26 @@ def _discard(output):
         LOG.warning("could not discard the output: %s", exc)
 
 
-def _load_state(path):
-    if not path:
-        return None
-    if not os.path.exists(path):
-        LOG.warning("state file %s does not exist; starting from each stream's `start`", path)
-        return None
-    with open(path, encoding="utf-8") as stream:
-        state = json.load(stream)
-    # accept a Singer STATE message as well as its value
-    return state.get("value", state) if state.get("type") == "STATE" else state
-
-
 def run(args, logging_setup=None):
     """
-    streamwright run. Whatever the outcome, a run that started logs its end (RunMetrics.finish), and --summary FILE is
-    written, with the error of a failed or interrupted run: the errors _run reports (_failed) - not log lines, which
-    the loggers' levels and handlers can drop - redacted and cut as log lines are. `logging_setup`: the command's
-    logs.LogSetup, which gets the run's Redactor and the network loggers of the source's connector.
+    streamwright run, as a job's run goes (jobs.run_logs.run_command): its lines carry its request id, its id in the
+    state store's run history, and with --log-dir (or $STREAMWRIGHT_LOG_DIR) it has a log file of its own, whose first
+    lines say when it started, its process id and the command, and whose last its exit code, Succeeded. or Failed.,
+    when it finished and how long it took (the console shows it, with runtime.state). The exit code.
+    """
+    args.written = written_source(args.source)    # its name names the run's log file
+    with run_command() as command:
+        args.request_id = command.request_id
+        command.exit_code = _summarized(args, logging_setup)
+    return command.exit_code
+
+
+def _summarized(args, logging_setup):
+    """
+    Whatever the outcome, a run that started logs its end (RunMetrics.finish), and --summary FILE is written, with the
+    error of a failed or interrupted run: the errors _run reports (_failed) - not log lines, which the loggers' levels
+    and handlers can drop - redacted and cut as log lines are. `logging_setup`: the command's logs.LogSetup, which gets
+    the run's Redactor and the network loggers of the source's connector.
     """
     problem = logs.summary_problem(getattr(args, "summary", None))
     if problem:
@@ -171,96 +195,37 @@ def _failed(errors, message, *args):
     errors.append(message % args if args else message)
 
 
-def _today_in_zone(started, timezone):
-    """The client's local date (for `today` and relative dates/windows): --timezone (an IANA name) or the machine's."""
-    try:
-        zone = zoneinfo.ZoneInfo(timezone) if timezone else None
-    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
-        raise InputError("unknown --timezone %r: use an IANA name such as America/New_York" % timezone) from None
-    return started.astimezone(zone).date() if zone else datetime.date.today()
-
-
-def _resolve_config_and_secrets(spec, provided_config, provided_secrets, today):
-    """(config, secrets) resolved from the spec's declared inputs, reporting every section's problems together."""
-    problems, values = [], {}
-    config_names = tuple(spec.get("config") or ())
-    for section, label, provided in (("config", "config", provided_config),
-                                     ("secrets", "secret", provided_secrets)):
-        try:
-            values[section] = resolve_inputs(spec.get(section), provided, label, today=today,
-                                             hide_values=section == "secrets",
-                                             config_names=config_names if section == "secrets" else ())
-        except InputError as exc:
-            problems.append(str(exc))
-    if problems:
-        raise InputError("; ".join(problems))
-    # secrets from files and Kubernetes mounts often end with a newline
-    secrets = {k: v.strip() if isinstance(v, str) else v for k, v in values["secrets"].items()}
-    return values["config"], secrets
-
-
-def _selection(args, source):
-    """(provided config, selected streams or exports): --config file values under --set, --stream or the file's."""
-    provided_config, file_streams = read_config_file(args.config) if args.config else ({}, None)
-    provided_config.update(dict(args.set))
-    selected = args.streams or file_streams
-    names = [s["name"] for s in source["streams"]]
-    exports = [export for stream in source["streams"] for export in sql.exports_of(stream)]
-    unknown = [name for name in selected or () if name not in names and name not in exports]
-    if unknown:
-        raise InputError("unknown stream(s): %s (streams/exports: %s)" % (
-            ", ".join(unknown), ", ".join(sorted(set(names) | set(exports)))))
-    return provided_config, selected
-
-
-def _provided_secrets(args, spec, redact):
-    provided = secrets_from_env(list((spec.get("secrets") or {}).keys()))
-    if args.secrets:
-        provided.update(read_values_file(args.secrets, warn=LOG.warning))
-    for value in provided.values():
-        redact.add(value)
-    return provided
-
-
-def _file_names(args, source, plan, selected, values):
+def _execute(command, args, run_inputs, *, state, output, metrics, errors, store=None):
     """
-    {export: path} of the exports that run and are named, or None: the run's --file-name, else the export's
-    `file_name`, else the source's `export.file_name`. Names apply to the file outputs only: --file-name with another
-    output is an error, a `file_name` in the YAML is not used there.
+    Runs the prepared command into `output`; the exit code. Every failure is reported (redacted). With a state store
+    (runtime.state) the run takes its lease (busy: exit 75), starts from its bookmarks unless --state FILE gives them,
+    saves its own once the output is closed, and ends in the store's run history.
     """
-    kind, _, directory = (args.output or "").partition(":")
-    if kind not in FILE_FORMATS or not directory:
-        if args.file_name is not None:
-            raise InputError(FILE_NAME_OUTPUTS)
-        return None
-    default = (source.get("export") or {}).get("file_name") if isinstance(source.get("export"), dict) else None
-    # the selected streams run with their `from_stream` parents, and all of them write their exports
-    running = plan.closure(selected or [s["name"] for s in source["streams"]])
-    templates = {}
-    for name in running:
-        stream = plan.streams[name].stream
-        for export in sql.exports_of(stream):
-            definition = stream["export"][export] if isinstance(stream["export"][export], dict) else {}
-            template = args.file_name or definition.get("file_name") or default
-            if template:
-                templates[export] = template
-    return export_files(templates, dict(values, format=kind), directory) if templates else None
-
-
-def _execute(command, args, run_inputs, *, state, output, metrics, errors):
-    """Runs the prepared command into `output`; the exit code. Every failure is reported (redacted)."""
     source, config, secrets, today, redact, selected, plan = run_inputs
-    closing = False
+    closing, outcome = False, "failed"
     try:
-        if args.state is None:  # duckdb and ducklake keep the state in the warehouse (SCHEMA._streamwright_state)
+        if store is not None:
+            state = store.begin((state or {}) if args.state else None)
+        if state is None and args.state is None:  # duckdb and ducklake keep the state in the warehouse too
             state = output.initial_state()
         command.execute(source, config, secrets, state=state, output=output, today=today, redact=redact,
                         metrics=metrics, selected=selected, plan=plan)
+        if store is not None:
+            store.fence()   # another run took the scope over: nothing is written
         closing = True  # closing writes the files or loads the data, and can fail too
         output.close()
         metrics.outputs = command.report(output)
+        if store is not None:
+            _save_bookmarks(store, metrics.state if metrics.state is not None else state, metrics.outputs)
         metrics.finish("ok")
+        outcome = "succeeded"
         return 0
+    except LeaseHeldError as exc:
+        _discard(output)
+        _failed(errors, "the run is busy: %s", redact(exc))
+        metrics.finish("failed")
+        outcome = "busy"
+        return BUSY_EXIT
     except KeyboardInterrupt:
         _abandon(output, closing, command, metrics)
         _failed(errors, "interrupted")
@@ -276,6 +241,17 @@ def _execute(command, args, run_inputs, *, state, output, metrics, errors):
         _abandon(output, closing, command, metrics)
         metrics.finish("interrupted")
         raise
+    finally:
+        if store is not None:
+            store.end(outcome, "; ".join(errors) or None)
+
+
+def _save_bookmarks(store, state, outputs):
+    try:
+        store.commit(state, outputs)
+    except Exception as exc:
+        raise RuntimeError("the output is written, but its bookmarks are not saved in %s: the next run starts from "
+                           "the earlier ones (%s)" % (store.target, exc)) from None
 
 
 def _abandon(output, closing, command, metrics):
@@ -287,31 +263,83 @@ def _abandon(output, closing, command, metrics):
 
 def _run(args, metrics, redact, logging_setup, errors):
     command = RunCommand(args, lambda message, *values: _failed(errors, message, *values))
+    settings, written = run_log_settings(args), getattr(args, "written", None) or {}
+    command.run_log = RunLog.for_job(written, command.run_id, settings or False, redact=redact)
+    if settings is not None and command.run_log is None and isinstance(written.get("name"), str):
+        LOG.warning("the run has no log file of its own: its name %r is not a job's (lowercase letters, digits and _, "
+                    "starting with a letter)", written["name"])
     try:
         prepared = command.prepare()
     except (InputError, ValueError, yaml.YAMLError, OSError) as exc:
         _failed(errors, "%s", exc)
-        return 2
+        prepared = None
     if prepared is None:
+        _record_unstarted(command, None, redact, errors)
         return 2
     source, plan = prepared
+    store = None
     try:
         metrics.source = source.get("name")
         spec = source.get("spec") or {}
-        provided_config, selected = _selection(args, source)
-        provided_secrets = _provided_secrets(args, spec, redact)
-        started = datetime.datetime.now(datetime.UTC)
-        today = _today_in_zone(started, args.timezone)
-        config, secrets = _resolve_config_and_secrets(spec, provided_config, provided_secrets, today)
+        provided_config, selected = selection(args, source)
+        given_secrets = provided_secrets(args, spec, redact)
+        provided_config, given_secrets = looked_up(args, source, provided_config, given_secrets,
+                                                   base_dir=command.base_dir, redact=redact)
+        started = command.started = datetime.datetime.now(datetime.UTC)
+        command.timezone = resolve_timezone(source.get("timezone"), spec.get("config"), provided_config)
+        today = started.astimezone(timezone_info(command.timezone)).date()
+        config, secrets = resolve_config_and_secrets(spec, provided_config, given_secrets, today)
         for value in secrets.values():
             redact.add(value)
-        file_names = _file_names(args, source, plan, selected, {
+        names = file_names(args, source, plan, selected, {
             "source": source["name"], "today": today, "config": config,
             "timestamp": started.strftime("%Y%m%dT%H%M%SZ")})
-        state = _load_state(args.state)
-        output = open_output(args.output, source=source, file_names=file_names)
-    except (InputError, ValueError, yaml.YAMLError, OSError) as exc:
-        _failed(errors, "%s", exc)
-        return 2
+        state = load_state(args.state)
+        store = open_source_store(source, config, secrets, base_dir=command.base_dir, run_id=command.run_id,
+                                  migrate=getattr(args, "apply_state_migrations", False), redact=redact,
+                                  run_log=command.run_log, started_at=command.created_at)
+        output = open_output(args.output, source=source, file_names=names)
+    except (InputError, ValueError, yaml.YAMLError, OSError, LookupFailedError, StoreError) as exc:
+        _failed(errors, "%s", redact(exc))
+        _stopped(command, store, source, redact, errors, reopen=not isinstance(exc, StoreError))
+        return 1 if isinstance(exc, (LookupFailedError, StoreError)) else 2
+    except Exception as exc:              # anything else (a function lookup's own error): redacted, and recorded
+        _failed(errors, "%s: %s", type(exc).__name__, redact(exc))
+        LOG.debug("details", exc_info=True)
+        _stopped(command, store, source, redact, errors)
+        return 1
+    except BaseException:
+        if store is not None:
+            store.end("failed", "interrupted")
+        raise
     return _execute(command, args, (source, config, secrets, today, redact, selected, plan), state=state, output=output,
-                    metrics=metrics, errors=errors)
+                    metrics=metrics, errors=errors, store=store)
+
+
+def _stopped(command, store, source, redact, errors, *, reopen=True):
+    """A run that stopped before it started: its open store ends it, else a store that exists records it."""
+    if store is not None:
+        store.end("failed", "; ".join(errors))
+    elif reopen:
+        _record_unstarted(command, source, redact, errors)
+
+
+def _record_unstarted(command, source, redact, errors):
+    """
+    A run that stopped before it started (a source that is not valid, a lookup, its inputs or output) is in its state
+    store's run history when that store exists, opened with the values given (no lookup runs again).
+    """
+    args = command.args
+    try:
+        source = source if source is not None else loader.load_source(command.layout) if command.layout else None
+        if source is None or not has_store(source):
+            return
+        secrets = provided_secrets(args, source.get("spec") or {}, redact)
+        store = open_source_store(source, given_config(args, source), secrets, base_dir=command.base_dir,
+                                  run_id=command.run_id, redact=redact, unstarted=True, run_log=command.run_log,
+                                  started_at=command.created_at)
+    except Exception as exc:  # the store's or the source's own problem: the run's errors are logged already
+        LOG.warning("the run is not in the source's run history: %s", redact(str(exc).strip().split("\n", 1)[0]))
+        return
+    if store is not None:
+        store.end("failed", "; ".join(errors) or None)

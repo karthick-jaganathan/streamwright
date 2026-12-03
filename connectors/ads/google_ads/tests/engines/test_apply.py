@@ -324,6 +324,15 @@ def test_a_partial_failure_finds_its_row_past_the_rows_never_sent(tmp_path, serv
         ("failed", "INVALID_ROW"), ("applied", None), ("failed", "DUPLICATE_CAMPAIGN_NAME")]
 
 
+def test_a_dry_run_leaves_an_items_customer_id_it_cannot_know_unchecked(tmp_path):
+    job = _job(tmp_path, CAMPAIGNS, call={"arguments": {"customer_id": "{{ account.customer_id }}"}})
+    job["connections"]["db"] = {"provider": "sqlite", "path": str(tmp_path / "accounts.db")}
+    job["fan_out"] = {"each": {"as": "account", "over": {"type": "database", "connection": "db", "rows": "many",
+                                                         "query": "SELECT customer_id FROM accounts"}}}
+    job["runtime"]["state"]["scope"] = "account:{{ account.customer_id }}"
+    assert run_job(job, secrets=dict(SECRETS), dry_run=True).exit_code == 0      # the lookups do not run
+
+
 def _dry(tmp_path):
     return _job(tmp_path, CAMPAIGNS, call={"arguments": {"customer_id": "123-456-7890", "validate_only": True}},
                 nulls="clear", on_row_error="continue")
@@ -333,7 +342,22 @@ def test_validate_only_fails_the_rows_google_finds_fault_with(tmp_path, services
     services["CampaignService"].reject = (1,)
     assert run_job(_dry(tmp_path), secrets=dict(SECRETS)).exit_code == 0
     assert [(status, result, code) for status, result, code in _outbox(tmp_path)] == [
-        ("applied", {"validate_only": True}, None), ("failed", None, "DUPLICATE_CAMPAIGN_NAME")]
+        ("applied", {"validate_only": True}, None),
+        ("failed", {"tag": "unclassified", "then": "continue", "error": {"category": "campaign_error",
+                                                                         "field": "create.name"}},
+         "DUPLICATE_CAMPAIGN_NAME")]
+
+
+def test_error_rules_match_a_rejection_by_its_category(tmp_path, services):
+    services["CampaignService"].reject = (1,)
+    job = _dry(tmp_path)
+    job["outputs"][0]["apply"].update(on_row_error="fail", error_rules=[
+        {"tag": "name_taken", "match": {"category": "campaign_error", "field": "create.name"}, "then": "ignore"}])
+    assert run_job(job, secrets=dict(SECRETS)).exit_code == 0       # a known rejection: the batch completes
+    assert _outbox(tmp_path)[1][1]["tag"] == "name_taken"
+    job["outputs"][0]["apply"]["error_rules"][0]["match"]["sub_category"] = "x"
+    assert any("match.sub_category: not a field of the error" in issue.message
+               for issue in JOB_ENGINE.validate_job(job).issues)
 
 
 def test_validate_only_with_unlocated_errors_fails_every_row(tmp_path, services):

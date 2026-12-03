@@ -93,11 +93,12 @@ def test_run_then_list_state(tmp_path, capsys, monkeypatch):
     config = tmp_path / "config.yaml"
     config.write_text("config: {limit: 3}\n")
     assert main(["run", _job(tmp_path), "--config", str(config), "--set", "limit=4"]) == 0
-    assert "job cli_job finished: 1 batch(es) (cli_job-00000001); o 1 rows" in capsys.readouterr().err
+    batch = open_sqlite(str(tmp_path / "state.db")).list_batches("cli_job")[0]["batch_id"]
+    assert "job cli_job finished: 1 batch(es) (%s); o 1 rows" % batch in capsys.readouterr().err
     assert _state(tmp_path, "list") == 0
     out = capsys.readouterr().out
-    assert "cli_job-00000001" in out and "completed" in out
-    assert _state(tmp_path, "retry", "cli_job-00000001") == 1
+    assert batch in out and "completed" in out
+    assert _state(tmp_path, "retry", batch) == 1
     assert "is not failed" in capsys.readouterr().err
 
 
@@ -119,12 +120,17 @@ def test_state_lock_options_fail_fast_without_persistent_state(tmp_path, capsys,
     assert "need a persistent runtime.state" in err
 
 
-def test_state_lock_policy_prune_requires_itemized_locking(tmp_path, capsys, monkeypatch):
+def test_a_run_whose_lease_another_run_holds_is_busy_or_skipped_under_prune(tmp_path, capsys, monkeypatch):
     job = _job(tmp_path)
     monkeypatch.setenv("STREAMWRIGHT_SECRET_PASSWORD", "x")
-    assert main(["run", job, "--state-lock-policy", "prune"]) == 2
-    err = capsys.readouterr().err
-    assert "lock policy prune needs runtime.state.lock.each" in err
+    assert _state(tmp_path, "migrate") == 0
+    store = open_sqlite(str(tmp_path / "state.db"))
+    other = store.acquire_lease("cli_job", "another-run", 300)
+    assert main(["run", job]) == 75                                         # fail: busy, run it again later
+    assert "run busy (exit 75)" in capsys.readouterr().err
+    assert main(["run", job, "--state-lock-policy", "prune"]) == 0          # prune: skipped
+    assert "skipped" in capsys.readouterr().err
+    store.release_lease(other)
 
 
 def test_state_lock_timeout_with_fail_policy_fails(tmp_path, capsys, monkeypatch):
@@ -169,8 +175,8 @@ def test_cli_itemized_locking_prune_and_wait(tmp_path, capsys, monkeypatch):
     store.initialize()
     lease_2 = store.acquire_lease("multi_acc_job", "other_runner", 300, tokens=("clientA:2",))
 
-    # Run with default policy (fail): should fail because clientA:2 is held
-    assert main(["run", str(path)]) == 1
+    # Run with default policy (fail): busy because clientA:2 is held (exit 75: run it again later)
+    assert main(["run", str(path)]) == 75
     err = capsys.readouterr().err
     assert "lease is held" in err or "lease_held" in err
 
@@ -231,18 +237,19 @@ def test_the_failed_job_policy_abandons_by_default_and_can_retry_or_block(tmp_pa
     job = _job(tmp_path, spec={}, steps=[{"name": "s", "sql": "SELECT error('boom')"}])
     retry = ["--failed-job-policy", "retry", "--max-job-attempts", "2"]
     assert main(["run", job]) == 1                                                  # attempt 1
+    failed = open_sqlite(str(tmp_path / "state.db")).list_batches("cli_job")[0]["batch_id"]
     assert main(["run", job, "--failed-job-policy", "block"]) == 1
     assert "is not retried (failed job policy block)" in capsys.readouterr().err
     assert main(["run", job, *retry]) == 1                                          # attempt 2
-    assert "retry: job_id=cli_job-00000001, attempt=2 of 2" in capsys.readouterr().err
+    assert "retry: job_id=%s, attempt=2 of 2" % failed in capsys.readouterr().err
     assert main(["run", job, *retry]) == 1
     assert "is not retried (started 2 time(s), max job attempts 2)" in capsys.readouterr().err
     assert _state(tmp_path, "list") == 0
     header, row = capsys.readouterr().out.splitlines()
     assert header.split()[:4] == ["JOB", "JOB_ID", "STATUS", "ATTEMPTS"] and row.split()[:4] == [
-        "cli_job", "cli_job-00000001", "failed", "2"]
+        "cli_job", failed, "failed", "2"]
     assert main(["run", job]) == 1                       # the default abandons it; the new batch fails in turn
-    assert "abandoned: job_id=cli_job-00000001, reason=failed job policy abandon" in capsys.readouterr().err
+    assert "abandoned: job_id=%s, reason=failed job policy abandon" % failed in capsys.readouterr().err
     assert [line.split()[2] for line in _listed(tmp_path, capsys)] == ["failed", "abandoned"]
     assert main(["run", job, "--max-job-attempts", "2"]) == 2
     assert "--max-job-attempts needs failed job policy retry (got abandon)" in capsys.readouterr().err
@@ -283,11 +290,12 @@ def test_state_actions_need_only_the_state_database(tmp_path, capsys):
     job_id = json.loads(capsys.readouterr().out)["job_id"]                 # the newest batch of a scope
     assert _state(tmp_path, "show", job_id) == 0
     shown = json.loads(capsys.readouterr().out)
-    assert (shown["scope"], shown["job_id"], shown["sequence"]) == ("client:a", job_id, 1) and "batch_id" not in shown
+    assert (shown["scope"], shown["job_id"], shown["sequence"]) == ("client:a", job_id, int(job_id[-8:]))
+    assert "batch_id" not in shown
     assert _state(tmp_path, "purge", "--job", "cli_job", "--older-than", "0s", "--scope", "client:b") == 0
     assert "purged 1" in capsys.readouterr().out
     assert _state(tmp_path, "leases", "--job", "cli_job") == 0
-    assert "scope:client:a" in capsys.readouterr().out
+    assert "no lease of cli_job is held" in capsys.readouterr().out            # released when the runs ended
     for wrong in (["list", "--strict"], ["list", "--set", "client=a"], ["migrate", "--limit", "3"], ["retry"],
                   ["purge"]):                                               # retry: a job id; purge: --job
         with pytest.raises(SystemExit) as usage:
@@ -301,6 +309,13 @@ def test_a_job_key_from_the_command_line_runs_once_per_scope(tmp_path, capsys):
         assert main(["run", job, "--set", "client=%s" % client, "--job-key", "2026-11-13"]) == 0
         assert len(open_sqlite(str(tmp_path / "state.db")).list_batches("cli_job", scope="client:%s" % client)) \
             == (1 if client == "a" else expected)
+    capsys.readouterr()
+    assert _state(tmp_path, "keys", "--job", "cli_job") == 0
+    keys = [line.split() for line in capsys.readouterr().out.splitlines()]
+    assert sorted((key[0], key[1], key[3]) for key in keys) == [("2026-11-13", "done", "client:a"),
+                                                                ("2026-11-13", "done", "client:b")]
+    assert _state(tmp_path, "keys", "--job", "cli_job", "--scope", "client:c") == 0
+    assert "no job key of cli_job in scope 'client:c'" in capsys.readouterr().out
     no_state = _job(tmp_path, spec={"config": {"limit": {"type": "integer", "default": 1}}}, runtime={})
     assert main(["run", no_state, "--job-key", "k"]) == 2
     assert "--job-key needs a persistent runtime.state" in capsys.readouterr().err

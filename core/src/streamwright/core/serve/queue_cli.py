@@ -25,9 +25,9 @@ import sys
 
 from streamwright.core.cli.commands.state import migrate, purge_age
 from streamwright.core.cli.help_format import DescriptionFormatter
+from streamwright.core.http_service.state_store import open_state
 from streamwright.core.jobs.state import StateError
 from streamwright.core.serve.config import ServiceError, load_state
-from streamwright.core.serve.queue_store import open_queue
 
 __all__ = ["register_queue"]
 
@@ -69,7 +69,7 @@ def _purge(store, args):
 
 def cmd_queue(args):
     try:
-        store = open_queue(load_state(args.serve_yaml))
+        store = open_state(load_state(args.serve_yaml))
         if args.queue_action == "migrate":
             return migrate(store.migrations(), args.dry_run)
         store.prepare(migrate=False)

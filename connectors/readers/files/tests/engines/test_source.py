@@ -24,7 +24,9 @@ import gzip
 import json
 import logging
 import os
+import time
 from types import MappingProxyType
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
@@ -284,6 +286,68 @@ def test_a_missing_file_is_skipped_with_a_warning_or_fails_with_on_missing_error
     assert caught.value.code == "NOT_FOUND"
 
 
+def read_at(root, arguments, run_ts, timezone=None):
+    session, context = open_session(root), ConnectorContext("files", Redactor())
+    context.run_ts, context.timezone = run_ts, timezone
+    try:
+        return [record for page in session.read(READ, arguments, context) for record in page]
+    finally:
+        session.close()
+
+
+def test_date_windows_and_newest_folders_are_dated_at_the_runs_time_in_its_time_zone(tmp_path, caplog):
+    for day in ("20261015", "20261016", "20261017"):
+        write(tmp_path / day / "a.csv", "id\n%s\n" % day[-2:])
+    write(tmp_path / "archive" / "a.csv", "id\n99\n")
+    caplog.set_level(logging.INFO)
+    run_ts = datetime.datetime(2026, 10, 17, 2, tzinfo=datetime.UTC)        # 2026-10-16 19:00 in Los Angeles
+    window = {"path": "{day}/a.csv", "days": {"last": 3}}
+    assert ids(read_at(tmp_path, window, run_ts)) == [15, 16, 17]
+    assert ids(read_at(tmp_path, window, run_ts, "America/Los_Angeles")) == [15, 16]
+    assert "files: no file for 2026-10-14" in caplog.text and "warning" not in caplog.text.lower()
+    assert ids(read_at(tmp_path, dict(window, timezone="UTC"), run_ts, "America/Los_Angeles")) == [15, 16, 17]
+    newest = {"path": "{folder}/a.csv", "folders": {"newest": 2, "match": "[0-9]{8}"}}
+    assert ids(read_at(tmp_path, newest, run_ts)) == [16, 17]
+    for path, message in (("../{folder}/a.csv", "may not contain '..'"),
+                          (str(tmp_path.parent) + "/{folder}/a.csv", "outside the roots")):
+        with pytest.raises(ConnectorError, match=message) as caught:
+            read_at(tmp_path, {"path": path, "folders": {"newest": 1}}, run_ts)
+        assert caught.value.code == "ACCESS_DENIED"
+
+
+@pytest.mark.parametrize(("timezone", "arguments", "expected"), [
+    ("Pacific/Kiritimati", [], "Pacific/Kiritimati"),
+    ("{{ config.timezone }}", ["--set", "timezone=Pacific/Pago_Pago"], "Pacific/Pago_Pago"),
+    (None, [], "UTC")])
+def test_a_source_run_dates_its_windows_at_its_start_in_the_sources_timezone(tmp_path, monkeypatch, timezone,
+                                                                            arguments, expected):
+    # Kiritimati and Pago Pago are 25 hours apart: never the same day; the machine's zone is never used
+    for name in ("Pacific/Kiritimati", "Pacific/Pago_Pago", "UTC"):
+        day = datetime.datetime.now(ZoneInfo(name)).strftime("%Y%m%d")
+        write(tmp_path / "data" / day / "a.csv", "id\n%s\n" % day)
+    source = {"kind": "source", "name": "feed", "auth": {"provider": "files", "roots": [str(tmp_path / "data")]},
+              "spec": {"config": {"timezone": {"type": "string", "default": "UTC"}}}}
+    if timezone:
+        source["timezone"] = timezone
+    write(tmp_path / "feed" / "source.yaml", yaml.safe_dump(source))
+    write(tmp_path / "feed" / "streams" / "rows.yaml", yaml.safe_dump({
+        "requests": [{"name": "raw", "operation": {"service": "object", "method": "read", "arguments": {
+            "path": "{day}/a.csv", "days": {"last": 1}}}}],
+        "transform": {"mode": "page", "steps": [{"name": "rows", "select": "SELECT record->>'id' AS id FROM raw"}]},
+        "export": {"rows": {"step": "rows"}}}))
+    out = tmp_path / "out"
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    try:
+        assert run_cli(["run", str(tmp_path / "feed"), "--allow-connector", "files", "--output", "jsonl:%s" % out,
+                        *arguments]) == 0
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    written = [json.loads(line) for path in sorted(out.rglob("*.jsonl")) for line in path.read_text().splitlines()]
+    assert written == [{"id": datetime.datetime.now(ZoneInfo(expected)).strftime("%Y%m%d")}]
+
+
 # * ---------------------
 # * match and recursive
 # * ---------------------
@@ -381,7 +445,7 @@ def test_the_files_demo_runs_offline_through_the_installed_definition(tmp_path):
     assert run_cli(["run", EXAMPLE, "--set", "data_root=%s" % DATA, "--allow-connector", "files",
                     "--output", "jsonl:%s" % out, "--summary", str(summary)]) == 0
     # the orders export names its file in the YAML (`file_name`); the others keep the default names
-    orders_file = out / "files_demo" / "orders" / ("%s.jsonl" % datetime.date.today().isoformat())
+    orders_file = out / "files_demo" / "orders" / ("%s.jsonl" % datetime.datetime.now(datetime.UTC).date().isoformat())
     written = {}
     others = [out / name for name in os.listdir(str(out)) if name not in ("state.json", "files_demo")]
     for path in [orders_file, *others]:

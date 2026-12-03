@@ -21,9 +21,27 @@ import json
 
 import duckdb
 
+# functions that read or change the connection's settings or logs: a source's steps and a macro's body may not call
+# them, nor a built-in macro that runs a subquery, which could read other table functions (denied_functions)
+DENIED_FUNCTIONS = ("current_setting", "getvariable", "getenv", "enable_logging", "disable_logging",
+                    "truncate_duckdb_logs", "write_log", "query", "query_table")
+
 
 class SqlAnalysisError(ValueError):
     """A query could not be parsed for table reads."""
+
+
+def denied_functions(connection):
+    """DENIED_FUNCTIONS and the built-in macros of `connection` that run a subquery (call it before making any)."""
+    return set(DENIED_FUNCTIONS) | {row[0] for row in connection.execute(
+        "SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_type = 'macro' "
+        "AND regexp_matches(macro_definition, '\\b(select|from)\\b', 'i')").fetchall()}
+
+
+def clear_proxy(connection):
+    """Blanks DuckDB's HTTP proxy settings, which it fills from HTTP_PROXY and the like: SQL must not read them."""
+    for name in ("http_proxy", "http_proxy_username", "http_proxy_password"):
+        connection.execute("SET %s = ''" % name)
 
 
 def query_references(tree):

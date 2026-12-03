@@ -1,0 +1,84 @@
+# /*************************************************************************
+# * Copyright 2026 Karthick Jaganathan
+# *
+# * Licensed under the Apache License, Version 2.0 (the "License");
+# * you may not use this file except in compliance with the License.
+# * You may obtain a copy of the License at
+# *
+# * https://www.apache.org/licenses/LICENSE-2.0
+# *
+# * Unless required by applicable law or agreed to in writing, software
+# * distributed under the License is distributed on an "AS IS" BASIS,
+# * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# * See the License for the specific language governing permissions and
+# * limitations under the License.
+# **************************************************************************/
+
+# The campaigns of an account, filtered by status and name: a read whose rows are the caller's (a response output),
+# for pickers and dropdowns. Nothing is written; the job needs no state.
+#
+#   streamwright duckdb run examples/google_ads/jobs/campaigns/list.yaml \
+#     --set customer_id=CUSTOMER_ID --set login_customer_id=MANAGER_ID --set name_contains=Brand \
+#     --secrets ~/.streamwright/google-ads-secrets.yaml --response -
+kind: DuckDBJob
+version: 1
+name: google_ads_campaigns_list
+description: Campaigns of an account, filtered by status and name, for pickers and dropdowns
+
+spec:
+  config:
+    customer_id: {type: string, required: true, pattern: "^[0-9]{10}$", description: "the account (10 digits)"}
+    login_customer_id: {type: string, required: true, pattern: "^[0-9]{10}$", description: "the manager account"}
+    status: {type: string, enum: [ENABLED, PAUSED, REMOVED], default: ENABLED}
+    name_contains: {type: string, default: "", pattern: "^[A-Za-z0-9_-]{0,50}$",       # it reaches the query:
+                    description: "part of the campaign's name (letters, digits, _ and -)"}  # confined for serve
+  secrets:
+    developer_token: {type: string, required: true}
+    client_id: {type: string, required: true}
+    client_secret: {type: string, required: true}
+    refresh_token: {type: string, required: true}
+
+connections:
+  ads:
+    provider: google_ads
+    developer_token: "{{ secrets.developer_token }}"
+    client_id: "{{ secrets.client_id }}"
+    client_secret: "{{ secrets.client_secret }}"
+    refresh_token: "{{ secrets.refresh_token }}"
+    login_customer_id: "{{ config.login_customer_id }}"
+  caller: {provider: response}
+
+steps:
+  - name: matching_campaigns
+    connection: ads
+    operation:
+      service: GoogleAdsService
+      method: search
+      arguments:
+        customer_id: "{{ config.customer_id }}"
+        query:
+          gaql:
+            select: [campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type]
+            from: campaign
+            where:                      # the builder quotes and escapes each value
+              - {field: campaign.status, op: "=", type: enum, value: "{{ config.status }}"}
+              - {field: campaign.name, op: LIKE, type: string, value: "%{{ config.name_contains }}%"}
+            order_by: [campaign.name]
+            limit: 500
+    sql: |
+      SELECT record->>'$.campaign.id'                       AS id,
+             record->>'$.campaign.name'                     AS name,
+             record->>'$.campaign.status'                   AS status,
+             record->>'$.campaign.advertising_channel_type' AS channel
+      FROM records
+
+outputs:
+  - name: campaigns
+    connection: caller
+    step: matching_campaigns
+    description: id, name, status and channel of each matching campaign, by name
+    max_rows: 500
+
+runtime:
+  threads: 4
+  memory_limit: 1GB

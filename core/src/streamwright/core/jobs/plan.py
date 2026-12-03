@@ -25,7 +25,7 @@ the tables a query reads, so a column or alias named like a step is not a depend
 """
 
 from streamwright.core.graph import toposort
-from streamwright.core.jobs.refs import STEP_REF, references, walk_strings
+from streamwright.core.jobs.refs import STEP_REF, neutral_sql, references, walk_strings
 from streamwright.core.sql.analysis import SqlAnalysisError as PlanError
 from streamwright.core.sql.analysis import sql_table_reads
 
@@ -65,7 +65,7 @@ def item_dependencies(item, reads_of=sql_table_reads):
     """What a step or output reads: its `sql` (by `reads_of`), its `step`, and `{{ step[.column] }}` elsewhere."""
     found = []
     if isinstance(item.get("sql"), str):
-        found.extend(sorted(reads_of(item["sql"])))
+        found.extend(sorted(reads_of(neutral_sql(item["sql"]))))
     if isinstance(item.get("step"), str):
         found.append(item["step"])
     for key, value in item.items():

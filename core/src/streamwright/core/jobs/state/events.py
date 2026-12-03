@@ -47,36 +47,43 @@ class EventOperations(SqlBase):
     def _resend_failed(self, conn: Any, job_name: str, batch_id: str, outputs: Sequence[str] | None) -> None:
         """
         A retried batch's failed apply rows of `outputs` (None: every output) back to pending, keeping their attempts
-        and last error until they are sent again; rows the operator skipped (UNKNOWN_OUTCOME) stay failed.
+        and last error until they are sent again; rows the operator skipped (UNKNOWN_OUTCOME) and rows an error rule
+        ignored (a known rejection) stay failed.
         """
         outputs = None if outputs is None else tuple(outputs)
         if outputs == ():
             return
         target = "" if outputs is None else " AND target IN (%s)" % self._marks(outputs)
         self._x(conn, "UPDATE {sw_events} SET status = 'pending', updated_at = {now} WHERE job_name = ? AND job_id = ? "
-                      "AND status = 'failed' AND COALESCE(error_code, '') <> 'UNKNOWN_OUTCOME'" + target,
+                      "AND status = 'failed' AND COALESCE(error_code, '') <> 'UNKNOWN_OUTCOME' AND COALESCE(%s, '') "
+                      "<> 'ignore'" % self._dialect.json_text("result", "then") + target,
                 (job_name, batch_id, *(outputs or ())))
 
     def list_pending_events(self, job_name: str, scope: str = "") -> list[dict[str, Any]]:
         """
         The scope's outbox rows not yet settled - events not sent, apply rows pending or in flight (a call whose
-        outcome is unknown) - in batch, output and row order.
+        outcome is unknown) - in batch, output and row order. An abandoned batch's rows are left out: nothing of it
+        is sent again.
         """
         rows = self._run(lambda conn: self._x(
             conn, "SELECT e.job_id, e.target, e.sequence, e.destination, e.payload, e.status, e.attempts "
                   "FROM {sw_events} e JOIN {sw_jobs} j ON j.job_name = e.job_name AND j.job_id = e.job_id "
                   "WHERE e.job_name = ? AND j.scope = ? AND e.status IN ('pending', 'in_flight') "
-                  "ORDER BY j.sequence, e.target, e.sequence", (job_name, scope)).fetchall())
+                  "AND j.status <> 'abandoned' ORDER BY j.sequence, e.target, e.sequence",
+            (job_name, scope)).fetchall())
         return [{"batch_id": row[0], "output_name": row[1], "event_sequence": int(row[2]), "destination": row[3],
                  "payload": _json_value(row[4]), "status": row[5], "attempts": int(row[6] or 0)} for row in rows]
 
-    def list_events(self, job_name: str, batch_id: str) -> list[dict[str, Any]]:
-        """A batch's outbox rows with their status and outcome (`streamwright state show`)."""
+    def list_events(self, job_name: str, batch_id: str, *, payloads: bool = False) -> list[dict[str, Any]]:
+        """A batch's outbox rows with their status and outcome (`streamwright state show`); `payloads`: their rows."""
         rows = self._run(lambda conn: self._x(
-            conn, "SELECT target, sequence, status, attempts, result, error_code, error_message FROM {sw_events} "
-                  "WHERE job_name = ? AND job_id = ? ORDER BY target, sequence", (job_name, batch_id)).fetchall())
-        return [{"output_name": row[0], "event_sequence": int(row[1]), "status": row[2], "attempts": int(row[3] or 0),
-                 "result": _json_value(row[4]), "error_code": row[5], "error_message": row[6]} for row in rows]
+            conn, "SELECT target, sequence, status, attempts, result, error_code, error_message%s FROM {sw_events} "
+                  "WHERE job_name = ? AND job_id = ? ORDER BY target, sequence" % (", payload" if payloads else ""),
+            (job_name, batch_id)).fetchall())
+        return [dict({"output_name": row[0], "event_sequence": int(row[1]), "status": row[2],
+                      "attempts": int(row[3] or 0), "result": _json_value(row[4]), "error_code": row[5],
+                      "error_message": row[6]}, **({"payload": _json_value(row[7])} if payloads else {}))
+                for row in rows]
 
     def count_events(self, job_name: str, batch_ids: Sequence[str]) -> dict[str, dict[str, int]]:
         """{job id: {status: rows}} of batches' outbox rows (apply rows and events), for `streamwright state list`."""
@@ -117,7 +124,8 @@ class EventOperations(SqlBase):
     def settle_in_flight_events(self, lease: Lease, batch_id: str, output_name: str | None, resend: bool) -> int:
         """
         Settles a batch's in-flight apply rows (an unknown outcome held for the operator): back to pending (`resend`)
-        or failed with the code UNKNOWN_OUTCOME; returns how many rows changed.
+        or failed with the code UNKNOWN_OUTCOME; returns how many rows changed. The batch's acknowledgement goes: what
+        the rows come to shows again.
         """
         target = "" if output_name is None else " AND target = ?"
         args = (lease.job_name, batch_id) + (() if output_name is None else (output_name,))
@@ -131,6 +139,7 @@ class EventOperations(SqlBase):
             self._check(conn, lease)
             count = int(self._x(conn, "SELECT COUNT(*) FROM {sw_events} " + where, args).fetchone()[0])
             self._x(conn, "UPDATE {sw_events} SET %s, updated_at = {now} %s" % (change, where), args)
+            self._x(conn, "DELETE FROM {sw_job_acks} WHERE job_name = ? AND target = ?", (lease.job_name, batch_id))
             return count
 
         return self._run(work)

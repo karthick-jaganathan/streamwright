@@ -19,6 +19,7 @@
 
 from sqlalchemy import MetaData, Table
 
+from streamwright.core.jobs.state.tables.acks import sw_job_acks
 from streamwright.core.jobs.state.tables.base import (
     DEFAULT_SCHEMA,
     KEY_LEN,
@@ -28,22 +29,32 @@ from streamwright.core.jobs.state.tables.base import (
     metadata,
     sqlalchemy_dialect,
 )
+from streamwright.core.jobs.state.tables.cache import sw_cache, sw_cache_parts
 from streamwright.core.jobs.state.tables.events import sw_events
+from streamwright.core.jobs.state.tables.job_keys import sw_job_keys
 from streamwright.core.jobs.state.tables.jobs import sw_jobs
 from streamwright.core.jobs.state.tables.leases import sw_leases
-from streamwright.core.jobs.state.tables.migrations import sw_migrations
+from streamwright.core.jobs.state.tables.migrations import ledger_table, sw_migrations
 from streamwright.core.jobs.state.tables.receipts import sw_receipts
 from streamwright.core.jobs.state.tables.requests import sw_requests
+from streamwright.core.jobs.state.tables.run_failures import sw_run_failures
+from streamwright.core.jobs.state.tables.run_logs import sw_run_logs
+from streamwright.core.jobs.state.tables.runs import sw_runs
 from streamwright.core.jobs.state.tables.sequences import sw_sequences
 from streamwright.core.jobs.state.tables.signatures import sw_signatures
 
 
+def tables_of(meta: MetaData, schema: str | None = None) -> dict[str, Table]:
+    """The tables of MetaData `meta` by name, bound to the optional schema."""
+    if schema is None:
+        return {table.name: table for table in meta.sorted_tables}
+    target_meta = MetaData(naming_convention=dict(NAMING_CONVENTION))
+    return {table.name: table.to_metadata(target_meta, schema=schema) for table in meta.sorted_tables}
+
+
 def get_tables(schema: str | None = None) -> dict[str, Table]:
     """Return all StreamWright state tables bound to the optional schema."""
-    if schema is None:
-        return {table.name: table for table in metadata.sorted_tables}
-    target_meta = MetaData(naming_convention=dict(NAMING_CONVENTION))
-    return {table.name: table.to_metadata(target_meta, schema=schema) for table in metadata.sorted_tables}
+    return tables_of(metadata, schema)
 
 
 __all__ = [
@@ -53,14 +64,23 @@ __all__ = [
     "PATH_LEN",
     "STATUS_LEN",
     "get_tables",
+    "ledger_table",
     "metadata",
     "sqlalchemy_dialect",
+    "sw_cache",
+    "sw_cache_parts",
     "sw_events",
+    "sw_job_acks",
+    "sw_job_keys",
     "sw_jobs",
     "sw_leases",
     "sw_migrations",
     "sw_receipts",
     "sw_requests",
+    "sw_run_failures",
+    "sw_run_logs",
+    "sw_runs",
     "sw_sequences",
     "sw_signatures",
+    "tables_of",
 ]

@@ -38,15 +38,16 @@ class ConnectorError(Exception):
     A failed connector call. `codes` are every provider error code it carries (`code` is the first), matched against
     `retry.codes` (the stream's, else the connector's `retry_codes`); `retryable` is the connector's own transient
     judgement for what has no code (a dropped connection) or what the vendor flags transient; `retry_after` is in
-    seconds.
+    seconds. `details` are the vendor error's fields (as a RowResult's), when a whole call is rejected.
     """
 
-    def __init__(self, message, code=None, retryable=False, retry_after=None, *, codes=()):
+    def __init__(self, message, code=None, retryable=False, retry_after=None, *, codes=(), details=None):
         super().__init__(message)
         self.codes = tuple(item for item in codes if item is not None) or (() if code is None else (code,))
         self.code = self.codes[0] if self.codes else None
         self.retryable = retryable
         self.retry_after = retry_after
+        self.details = details
 
 
 class ComponentLoadError(Exception):
@@ -76,7 +77,8 @@ class ConnectorContext:
     What a stream gives its connector's session: redaction - secret() masks what the connector obtains while the run
     goes (access tokens, refreshed tokens, signatures) in every log line and error - and calls with the stream's rate
     limit and retry policy, counted in the run's metrics (`metrics`, logs.RunMetrics) for the stream and request in
-    `where`, which the runner sets. `connector` is the connector's name; `attempt` is the attempts the last call took.
+    `where`, which the runner sets (with `run_ts` and `timezone`: the time that dates file read paths, path_windows).
+    `connector` is the connector's name; `attempt` is the attempts the last call took.
     Sessions raise ConnectorError for the errors of their vendor (see runtime.api_calls); call() retries
     those its policy names and lets every other exception through.
     """
@@ -95,6 +97,8 @@ class ConnectorContext:
         self.metrics = metrics
         self.clock = clock
         self.where = None  # the stream, request, partition and window of the calls being made
+        self.run_ts = None  # the run's time (a job's: its batch's, pinned) and time zone: dates in read paths
+        self.timezone = None
         self.attempt = 0
         self.log = LOG
 

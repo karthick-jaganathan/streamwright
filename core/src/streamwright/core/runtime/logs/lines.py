@@ -40,9 +40,9 @@ FIELDS = ("event", "stream", "partition", "window", "request", "export", "export
           "url", "page", "records", "pages", "requests", "retries", "failed_partitions", "streams", "outputs",
           "duration_ms", "status", "code", "attempt", "bytes", "path", "table", "outcome", "database", "job_id",
           "run_id", "queue_wait_ms", "job_request", "job_status", "checks", "job_step",   # job_*: an async job's
-          "parameters", "sql")
+          "parameters", "sql", "cache_key", "cache_scope", "age_s")      # cache_*, age_s: a cached call's
 # the log context's keys (runtime/logs/context.py): JSON lines carry them for every logger, labels as one object
-CONTEXT_KEYS = ("job", "labels", "item", "scope", "job_id", "step", "output", "lookup")
+CONTEXT_KEYS = ("job", "labels", "item", "scope", "job_id", "step", "output", "lookup", "request_id")
 
 
 def level_number(level):

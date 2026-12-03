@@ -172,6 +172,9 @@ rows.
 `Format: Csv`, `PredefinedTime: Last30Days`, `CampaignType: [Search, Shopping]`. `TimePeriod` is not allowed as a
 column with `Aggregation: Summary`.
 
+**Rejected rows.** An apply output's rejected row keeps its `ErrorCode` as its code and, for `apply.error_rules`, its
+`numeric_code`, `field_path` and `type`.
+
 ## Engines
 
 ### Execution & Behavior

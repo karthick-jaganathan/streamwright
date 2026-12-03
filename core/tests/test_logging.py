@@ -312,7 +312,7 @@ def test_json_lines_parse_and_carry_fields(api, tmp_path, monkeypatch, capsys):
     for line in lines:
         assert list(line)[:4] == ["time", "level", "logger", "message"]
         assert line["time"].endswith("Z") and datetime.datetime.fromisoformat(line["time"].replace("Z", "+00:00"))
-    today = datetime.date.today().isoformat()
+    today = datetime.datetime.now(datetime.UTC).date().isoformat()
     (start,) = events(err, "stream_start")
     assert start["stream"] == "items" and start["logger"] == "streamwright.source" and start["level"] == "INFO"
     (request,) = events(err, "http_request")
@@ -870,7 +870,7 @@ def test_the_summary_of_a_run(api, tmp_path, monkeypatch, capsys):
         "name": "items", "mode": "page", "partitions": 1, "failed_partitions": 0, "windows": 1, "pages": 1,
         "requests": {"raw_items": 1}, "retries": 0, "records_read": 2, "exports": {"items": 2}, "duration_s": None}
     assert [(entry["export"], entry["records"]) for entry in summary["outputs"]] == [("items", 2)]
-    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    yesterday = (datetime.datetime.now(datetime.UTC).date() - datetime.timedelta(days=1)).isoformat()
     assert summary["state"] == {"bookmarks": {"items": {"{}": yesterday}}}
     assert os.listdir(str(tmp_path / "out")) == ["run.json"]  # written atomically: no temporary file is left
 

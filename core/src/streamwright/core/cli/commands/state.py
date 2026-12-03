@@ -23,39 +23,51 @@
     show        one batch (JOB_ID) or a run's batches (--request-id): pinned manifest, receipts, every row's outcome
     retry       a failed batch resumes from the status it failed in at the job's next run
     abandon     a batch is given up: its scope runs new batches again
+    forget-key  a job key's finished batches no longer stop a run with that key in their scope
+    ack         a problem the console lists under Needs attention moves to Acknowledged (unack undoes it; acks lists)
+    cache       call steps' cached answers (cache: {scope: store}): list, or clear a job's (or step's)
     resend      an apply output's held rows (unknown outcome) are sent again at the next run
     skip        an apply output's held rows are marked failed (UNKNOWN_OUTCOME)
     leases      a job's lease tokens
-    purge       a job's old completed, abandoned and skipped batches are deleted (sequences are kept)
+    runs        the run history: every run of a job, its outcome, and the failures no batch holds
+    purge       a job's old completed, abandoned and skipped batches and old runs are deleted (sequences are kept)
     migrations  every migration of the state tables: applied or pending
     migrate     the pending migrations are applied
     check       exit 0 when the tables are current, 1 when a migration is pending
 """
 
 import argparse
-import datetime
-import sys
 from types import MappingProxyType
 
 from streamwright.core.cli.help_format import DescriptionFormatter
-from streamwright.core.cli.state_batches import cmd_change, cmd_leases, cmd_list, cmd_purge, cmd_show
-from streamwright.core.config.inputs import InputError, parse_duration
-from streamwright.core.jobs.state.url import ENV_STATE_URL, migration_runner_for_url
+from streamwright.core.cli.state_acks import cmd_ack, cmd_acks, cmd_unack
+from streamwright.core.cli.state_batches import (
+    cmd_change,
+    cmd_forget_key,
+    cmd_keys,
+    cmd_leases,
+    cmd_list,
+    cmd_purge,
+    cmd_show,
+)
+from streamwright.core.cli.state_cache import cmd_cache_clear, cmd_cache_list
+from streamwright.core.cli.state_migrations import check, cmd_check, cmd_migrate, cmd_migrations, migrate, migrations
+from streamwright.core.cli.state_runs import cmd_runs
+from streamwright.core.config.inputs import InputError, parse_age
+from streamwright.core.jobs.state.url import ENV_STATE_URL
 
-__all__ = ["check", "cmd_change", "cmd_check", "cmd_leases", "cmd_list", "cmd_migrate", "cmd_migrations",
-           "cmd_purge", "cmd_show", "migrate", "migrations", "purge_age", "register"]
-
-SUCCESS = 0
-FAILURE = 1
-INVALID_INPUT = 2
+__all__ = ["check", "cmd_ack", "cmd_acks", "cmd_cache_clear", "cmd_cache_list", "cmd_change", "cmd_check",
+           "cmd_forget_key", "cmd_leases", "cmd_list", "cmd_migrate", "cmd_migrations", "cmd_purge", "cmd_runs",
+           "cmd_show", "cmd_unack", "migrate", "migrations", "purge_age", "register"]
 
 
 _DESCRIPTION = """\
 The bookkeeping of every job - DuckDBJob and SparkJob alike - in its state database (runtime.state: the sw_* tables),
 named by --url or $%s: no job manifest and no config. list and show read the batches and each batch's rows (their
 outcome: applied or failed, the vendor's result or error), by job id or by the request id of the run that made them
-(`req=sw_...` on its log lines); retry, abandon, resend and skip settle a batch; leases and purge look after a job;
-migrations, migrate and check look after the tables (a run applies them only with --apply-state-migrations or
+(`req=sw_...` on its log lines); retry, abandon, resend and skip settle a batch; forget-key lets a job key run
+again; ack moves a problem the console shows out of Needs attention (unack, acks); leases and purge look after a
+job; migrations, migrate and check look after the tables (a run applies them only with --apply-state-migrations or
 runtime.state.apply_migrations: true).""" % ENV_STATE_URL
 
 _URL_HELP = ("the state database: sqlite:///state.db (relative to the working folder), sqlite:////abs/state.db, "
@@ -78,10 +90,9 @@ _CHANGES = MappingProxyType({
 
 
 def purge_age(text):
-    """A purge age: days as a number (30), or a duration (30d, 12h)."""
-    text = str(text).strip()
+    """An age (purge --older-than, runs --since): days as a number (30), or a duration (30d, 12h)."""
     try:
-        return datetime.timedelta(days=int(text)) if text.isdigit() else parse_duration(text)
+        return parse_age(text)
     except InputError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -95,7 +106,7 @@ def register(subparsers):
     parser = subparsers.add_parser(
         "state",
         help="the bookkeeping of every job in its state database (--url): list and show batches and their rows, "
-             "retry, abandon, resend, skip, leases, purge; the tables' migrations",
+             "retry, abandon, resend, skip, forget-key, ack, leases, purge, cache; the tables' migrations",
         description=_DESCRIPTION,
         formatter_class=DescriptionFormatter,
     )
@@ -119,7 +130,8 @@ def register(subparsers):
     p_list.add_argument("--status", metavar="STATUS",
                         help="only batches in this status (e.g. failed, completed, abandoned)")
     p_list.add_argument("--request-id", metavar="ID",
-                        help="only the batches of the run with this request id (`req=sw_...` in its log lines)")
+                        help="only the batches the run with this request id made or resumed (`req=sw_...` in its log "
+                             "lines)")
     p_list.add_argument("--limit", type=int, default=20, metavar="N", help="the most batches to list (default: 20)")
     p_list.add_argument("--json", action="store_true", help="one JSON object per batch instead of a table")
     p_list.set_defaults(command_handler=cmd_list)
@@ -135,7 +147,8 @@ def register(subparsers):
     _add_url_options(p_show)
     _add_job_id(p_show, required=False)
     p_show.add_argument("--request-id", metavar="ID",
-                        help="the request id of the run (`req=sw_...` in its log lines): its batches")
+                        help="the request id of the run (`req=sw_...` in its log lines): the batches it made or "
+                             "resumed")
     p_show.set_defaults(command_handler=cmd_show)
 
     for action, (text, _) in _CHANGES.items():
@@ -148,18 +161,29 @@ def register(subparsers):
                                   help="only this apply output's rows (default: every output)")
         p_change.set_defaults(command_handler=cmd_change)
 
-    p_leases = sub.add_parser("leases", help="a job's lease tokens: owner, epoch, expiry", formatter_class=raw,
-                              description="List every lease token of a job (scope:<scope> and lock tokens): held or "
-                                          "free, its epoch, owner and expiry.")
+    _add_keys(sub)
+    _add_acks(sub)
+    _add_cache(sub)
+
+    p_leases = sub.add_parser("leases", help="a job's leases held now: owner, epoch, expiry", formatter_class=raw,
+                              description="List the lease tokens of a job a run holds (scope:<lease or scope> and "
+                                          "lock tokens): its owner (<run id>/<host>:<pid>:<random>), epoch and "
+                                          "expiry. A row lives while it is held; an expired one is a run that died "
+                                          "(the next run takes it over; purge deletes it).")
     _add_url_options(p_leases)
     p_leases.add_argument("--job", metavar="NAME", required=True, help="the job (its `name`)")
     p_leases.add_argument("--json", action="store_true", help="the leases as a JSON list")
     p_leases.set_defaults(command_handler=cmd_leases)
 
+    _add_runs(sub)
     p_purge = sub.add_parser("purge", help="delete a job's old completed, abandoned and skipped batches",
                              formatter_class=raw,
                              description="Delete a job's completed, abandoned and skipped batches with their receipts "
-                                         "and outbox rows; their sequences are kept.")
+                                         "and outbox rows (its numbers are kept; a scope's latest completed batch "
+                                         "stays while it carries bookmarks to the next), and, without --scope, its "
+                                         "call steps' cached answers expired before the age, its runs that ended "
+                                         "before it, its job keys past keep_job_keys and the lease rows of runs "
+                                         "that died before it.")
     _add_url_options(p_purge)
     p_purge.add_argument("--job", metavar="NAME", required=True, help="the job (its `name`)")
     p_purge.add_argument("--older-than", type=purge_age, metavar="AGE",
@@ -198,6 +222,147 @@ def register(subparsers):
     p_check.set_defaults(command_handler=cmd_check)
 
 
+def _add_keys(sub):
+    """`state forget-key | keys`."""
+    raw = DescriptionFormatter
+    p_forget = sub.add_parser("forget-key", help="let a job key run again: its finished batches stop holding it",
+                              formatter_class=raw,
+                              description="A batch with a job key (--job-key, runtime.state.job_key) runs once per "
+                                          "scope (or once in the whole job, runtime.state.job_key_unique: job): a "
+                                          "later run with the key does nothing. A batch abandoned having sent "
+                                          "nothing lets its key go by itself; forget-key lets go of a key whose "
+                                          "batch completed or sent something (its history stays), so the job's "
+                                          "next run with it runs again. An unfinished batch with the key is retried "
+                                          "or abandoned first.\n\n"
+                                          "  streamwright state forget-key --url sqlite:///state.db --job feeds "
+                                          "--scope account:1001:feed:9f2c 20261017:4096")
+    _add_url_options(p_forget)
+    p_forget.add_argument("key", metavar="KEY", help="the job key, as `state show` shows it (job_key)")
+    p_forget.add_argument("--job", metavar="NAME", required=True, help="the job (its `name`)")
+    p_forget.add_argument("--scope", metavar="TEXT", help="where the key is unique: its batch's runtime.state.scope "
+                                                          "(default: none, or a key unique in the whole job)")
+    p_forget.set_defaults(command_handler=cmd_forget_key)
+
+    p_keys = sub.add_parser("keys", help="a job's job keys: the batch that claimed each, held or done",
+                            formatter_class=raw,
+                            description="List a job's job keys, newest first: where each is unique (its scope, or "
+                                        "<job> with job_key_unique: job), the batch that claimed it, held (that "
+                                        "batch is unfinished) or done, and until when a done key is kept "
+                                        "(keep_job_keys; - for good). A key outlives its batch: purge deletes a "
+                                        "batch, not the fact that its work was done.")
+    _add_url_options(p_keys)
+    p_keys.add_argument("--job", metavar="NAME", required=True, help="the job (its `name`)")
+    p_keys.add_argument("--scope", metavar="TEXT", help="only the keys unique in this scope (\"\" for the whole job)")
+    p_keys.add_argument("--limit", type=int, default=100, metavar="N", help="the most keys to list (default: 100)")
+    p_keys.add_argument("--json", action="store_true", help="the keys as a JSON list")
+    p_keys.set_defaults(command_handler=cmd_keys)
+
+
+def _add_acks(sub):
+    """`state ack | unack | acks`."""
+    raw = DescriptionFormatter
+    p_ack = sub.add_parser("ack", help="acknowledge a problem: the console lists it under Acknowledged, not Needs "
+                                       "attention", formatter_class=raw,
+                           description="Acknowledge a problem the console lists under Needs attention - a failed, "
+                                       "held, interrupted or rejected batch (by its job id) or a failed run (by its "
+                                       "run id) - so it is listed under Acknowledged, with who (user@host; under sudo, "
+                                       "the person who ran it), when and the note. "
+                                       "Nothing else changes: the batch keeps its status, its job key and its "
+                                       "retries. It holds while the problem is the same: a retry, resend or skip of "
+                                       "the batch drops it, and a later failure is a new batch or run, so it shows "
+                                       "again. With --job alone: every item of the job that needs attention now - "
+                                       "its scopes whose newest batch failed, was abandoned or has rejected rows, "
+                                       "and its failed run - but held ones, which need resend or skip each.\n\n"
+                                       "  streamwright state ack --url sqlite:///state.db orders-f4bab560-00000004 "
+                                       "--note \"vendor outage\"\n"
+                                       "  streamwright state ack --url sqlite:///state.db --job feeds --note \"old "
+                                       "scope formats\"")
+    _add_url_options(p_ack)
+    _add_target(p_ack, "every item of the job that needs attention now, held ones aside")
+    p_ack.add_argument("--note", metavar="TEXT", help="why, as the console shows it (at most 500 characters)")
+    p_ack.set_defaults(command_handler=cmd_ack)
+
+    p_unack = sub.add_parser("unack", help="undo an acknowledgement: the item shows under Needs attention again",
+                             formatter_class=raw,
+                             description="Undo an acknowledgement: the item shows under Needs attention again while "
+                                         "it needs a person. With --job alone: every acknowledgement of the job.\n\n"
+                                         "  streamwright state unack --url sqlite:///state.db "
+                                         "orders-f4bab560-00000004\n"
+                                         "  streamwright state unack --url sqlite:///state.db --job feeds")
+    _add_url_options(p_unack)
+    _add_target(p_unack, "every acknowledgement of the job")
+    p_unack.set_defaults(command_handler=cmd_unack)
+
+    p_acks = sub.add_parser("acks", help="the acknowledgements: who acknowledged which problem, when and why",
+                            formatter_class=raw,
+                            description="List the acknowledgements, newest first: job, the batch's job id or the "
+                                        "run's id, the problem acknowledged (failed, held, interrupted, rejected or "
+                                        "run), scope, who, when and the note.\n\n"
+                                        "  streamwright state acks --url sqlite:///state.db --job feeds")
+    _add_url_options(p_acks)
+    p_acks.add_argument("--job", metavar="NAME", help="only this job's acknowledgements")
+    p_acks.add_argument("--json", action="store_true", help="one JSON object per acknowledgement instead of a table")
+    p_acks.set_defaults(command_handler=cmd_acks)
+
+
+def _add_target(parser, whole):
+    parser.add_argument("target", nargs="?", metavar="JOB_ID|RUN_ID",
+                        help="a batch's job id (as `state list` shows it) or a run's id (as `state runs` shows it)")
+    parser.add_argument("--job", metavar="NAME", help="the job: alone, %s; with an id, the job when the id is in "
+                                                      "several jobs" % whole)
+
+
+def _add_cache(sub):
+    """`state cache list | clear`."""
+    raw = DescriptionFormatter
+    p_cache = sub.add_parser("cache", help="call steps' cached answers (cache: {scope: store}): list or clear",
+                             formatter_class=raw,
+                             description="The answers call steps keep in the state store (cache: {scope: store}): "
+                                         "list them, or clear a job's (or one step's) so the next call fetches "
+                                         "again. `purge` also drops a job's answers expired before its age.\n\n"
+                                         "  streamwright state cache list --url sqlite:///state.db --job feeds\n"
+                                         "  streamwright state cache clear --url sqlite:///state.db --job feeds "
+                                         "--step conversion_actions")
+    cache_sub = p_cache.add_subparsers(dest="cache_action", required=True, metavar="ACTION")
+    p_cache_list = cache_sub.add_parser("list", help="the cached answers: step, state, records, parts, size, expiry")
+    _add_url_options(p_cache_list)
+    p_cache_list.add_argument("--job", metavar="NAME", help="only this job's answers")
+    p_cache_list.add_argument("--json", action="store_true", help="one JSON object per answer instead of a table")
+    p_cache_list.set_defaults(command_handler=cmd_cache_list)
+    p_cache_clear = cache_sub.add_parser("clear", help="delete a job's cached answers (of one step)")
+    _add_url_options(p_cache_clear)
+    p_cache_clear.add_argument("--job", metavar="NAME", required=True, help="the job (its `name`)")
+    p_cache_clear.add_argument("--step", metavar="NAME", help="only this call step's answers")
+    p_cache_clear.set_defaults(command_handler=cmd_cache_clear)
+
+
+def _add_runs(sub):
+    """`state runs`."""
+    p_runs = sub.add_parser("runs", help="the run history: every run of a job and the failures no batch holds",
+                            formatter_class=DescriptionFormatter,
+                            description="List the runs, newest first: job, run id (the request id of its log lines), "
+                                        "status (succeeded, failed, skipped), start, duration, batches, fan-out "
+                                        "passes (failed), the failures no batch holds (UNBATCHED: a run, or a pass, "
+                                        "that failed before it had a batch - a lookup that cannot reach its "
+                                        "database) and the error. A run is recorded when it ends.\n\n"
+                                        "  streamwright state runs --url sqlite:///state.db --job feeds\n"
+                                        "  streamwright state runs --url sqlite:///state.db --status failed "
+                                        "--since 1d\n"
+                                        "  streamwright state runs --url sqlite:///state.db --run-id sw_EUAh...   # "
+                                        "what failed in it, as JSON")
+    _add_url_options(p_runs)
+    p_runs.add_argument("--job", metavar="NAME", help="only this job's runs (its `name`)")
+    p_runs.add_argument("--status", choices=("succeeded", "failed", "skipped", "busy"),
+                        help="only runs that ended so (busy: another run held their lease)")
+    p_runs.add_argument("--since", type=purge_age, metavar="AGE",
+                        help="only runs started within this age: days (7) or a duration (7d, 12h)")
+    p_runs.add_argument("--limit", type=int, default=20, metavar="N", help="the most runs to list (default: 20)")
+    p_runs.add_argument("--json", action="store_true", help="one JSON object per run instead of a table")
+    p_runs.add_argument("--run-id", metavar="ID", help="one run as JSON, with what failed in it: its fan_out passes "
+                                                       "and items, and their errors")
+    p_runs.set_defaults(command_handler=cmd_runs)
+
+
 def _add_url_options(parser: argparse.ArgumentParser):
     parser.add_argument("--url", metavar="URL", help=_URL_HELP)
     parser.add_argument(
@@ -212,80 +377,3 @@ def _add_job_id(parser, *, required):
     parser.add_argument("job_id", nargs=None if required else "?", metavar="JOB_ID",
                         help="the batch's job id, as `state list` shows it")
     parser.add_argument("--job", metavar="NAME", help="the job (its `name`), when a job id is in several jobs")
-
-
-# * ----------
-# * migrations
-# * ----------
-
-def _runner(args, existing=True):
-    """The URL's MigrationRunner (None: the error is written). `existing`: a SQLite or DuckDB file must be there (only
-    a real migrate creates one)."""
-    try:
-        return migration_runner_for_url(args.url, schema=args.schema, existing=existing)
-    except (ValueError, ImportError) as exc:
-        sys.stderr.write("streamwright state: %s\n" % exc)
-        return None
-
-
-def migrate(runner, dry_run=False) -> int:
-    """Applies a store's pending migrations (or prints their SQL); the exit code."""
-    if dry_run:
-        plan = runner.apply(dry_run=True)
-        if not plan:
-            sys.stdout.write("The state tables in %s are up to date: no pending migrations.\n" % runner.target)
-        else:
-            sys.stdout.write("-- State database: %s\n" % runner.target)
-        for item in plan:
-            sys.stdout.write("-- Migration %s: %s\n" % (item["name"], item.get("description") or ""))
-            sys.stdout.writelines("%s;\n\n" % statement for statement in item["statements"])
-        return SUCCESS
-    try:
-        applied = runner.apply()
-    except Exception as exc:  # the database's own error (permissions, connection, ...)
-        sys.stderr.write("streamwright state migrate: %s\n" % exc)
-        return FAILURE
-    if not applied:
-        sys.stdout.write("The state tables in %s are up to date: no migrations to apply.\n" % runner.target)
-    for record in applied:
-        sys.stdout.write("Applied migration %s to %s (store id %s)\n" % (record["name"], runner.target,
-                                                                       record["store_id"]))
-    return SUCCESS
-
-
-def migrations(runner) -> int:
-    """Lists every migration: applied or not, when, and the store identity."""
-    records = runner.show()
-    sys.stdout.write("State database: %s\n" % runner.target)
-    sys.stdout.write("%-8s %-25s %-9s %-26s %s\n" % ("Version", "Name", "Applied", "Applied at", "Store id"))
-    for record in records:
-        sys.stdout.write("%-8s %-25s %-9s %-26s %s\n" % (
-            record["version"], record["name"], "yes" if record["applied"] else "no", record["applied_at"] or "",
-            record["store_id"] or ""))
-    return SUCCESS
-
-
-def check(runner) -> int:
-    """Exit 0 when every migration is applied, 1 (listing the pending ones) otherwise."""
-    pending = [record["name"] for record in runner.show() if not record["applied"]]
-    if pending:
-        sys.stdout.write("The state tables in %s need migrations: %s (run migrate)\n" % (runner.target,
-                                                                                        ", ".join(pending)))
-        return FAILURE
-    sys.stdout.write("The state tables in %s are up to date.\n" % runner.target)
-    return SUCCESS
-
-
-def cmd_migrate(args) -> int:
-    runner = _runner(args, existing=args.dry_run)
-    return INVALID_INPUT if runner is None else migrate(runner, args.dry_run)
-
-
-def cmd_migrations(args) -> int:
-    runner = _runner(args)
-    return INVALID_INPUT if runner is None else migrations(runner)
-
-
-def cmd_check(args) -> int:
-    runner = _runner(args)
-    return INVALID_INPUT if runner is None else check(runner)

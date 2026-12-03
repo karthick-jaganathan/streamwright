@@ -24,11 +24,13 @@ from streamwright.core.jobs.state.tables import get_tables
 
 VERSION = 1
 NAME = "0001_initial_schema"
-DESCRIPTION = ("Create the state tables (sw_leases, sw_jobs, sw_sequences, sw_receipts, sw_events, sw_signatures, "
-               "sw_requests, sw_migrations)")
+DESCRIPTION = ("Create the state tables (sw_leases, sw_jobs, sw_job_keys, sw_sequences, sw_receipts, sw_events, "
+               "sw_signatures, sw_requests, sw_cache, sw_cache_parts, sw_runs, sw_run_failures, sw_run_logs, "
+               "sw_job_acks, sw_migrations)")
 
-TABLE_ORDER = ("sw_migrations", "sw_leases", "sw_jobs", "sw_sequences", "sw_receipts", "sw_events", "sw_signatures",
-               "sw_requests")
+TABLE_ORDER = ("sw_migrations", "sw_leases", "sw_jobs", "sw_job_keys", "sw_sequences", "sw_receipts", "sw_events",
+               "sw_signatures", "sw_requests", "sw_cache", "sw_cache_parts", "sw_runs", "sw_run_failures",
+               "sw_run_logs", "sw_job_acks")
 
 
 def get_statements(dialect_name, schema=None):

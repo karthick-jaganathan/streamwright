@@ -66,6 +66,10 @@ class JobRules:
       step_reference_keys  item keys that may hold `{{ step.column }}` references
       source_reference_keys  step keys passed to the source engine, which renders their other references
       step_kinds           {step kind: allowed step keys}
+      results_after_delivery  outputs may read apply outputs' results (written once the rows were sent)
+      macro_problems       macro_problems(paths, base_dir): what is wrong with the job's `macros:` files (relative paths
+                           start at base_dir) in the engine's own SQL, a list of core.sql.macros.MacroProblem; None for
+                           an engine without macros (its manifest refuses the key)
     """
     kind = None
     reserved_names = RESERVED_NAMES
@@ -73,6 +77,8 @@ class JobRules:
     step_reference_keys = frozenset()      # item keys whose {{ step.column }} references the engine renders
     source_reference_keys = frozenset()    # step keys whose other references the source engine renders
     step_kinds = MappingProxyType({})
+    results_after_delivery = False
+    macro_problems = None
 
     @property
     def engine(self):
@@ -126,6 +132,10 @@ class JobRules:
         engine reaches through a call, streamwright.core.jobs.apply), its problems [(code, message, is_warning)].
         """
         return
+
+    def returns_rows(self, connection):
+        """Whether outputs through `connection` return their rows to the caller (a response) instead of writing."""
+        return False
 
     def check_publish(self, output, connection):
         """

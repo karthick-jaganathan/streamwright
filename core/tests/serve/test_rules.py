@@ -17,6 +17,8 @@
 
 """serve.yaml and what a service checks before it exposes a job (plan §5.2-§5.5), and its callers' credentials."""
 
+import datetime
+import re
 import time
 import types
 
@@ -24,17 +26,20 @@ import pytest
 import yaml
 
 from streamwright.core import cli
+from streamwright.core.http_service.errors import RequestError
+from streamwright.core.http_service.state import StateSpec
+from streamwright.core.http_service.state_store import open_state
 from streamwright.core.jobs.state.url import open_url
 from streamwright.core.serve import cli as serve_cli
-from streamwright.core.serve.config import ServiceError, StateSpec, load_service, parse_size
-from streamwright.core.serve.envelope import RequestError
-from streamwright.core.serve.queue_store import open_queue
+from streamwright.core.serve.config import ServiceError, load_service, parse_size
+from streamwright.core.serve.downloads import Downloads, download_targets, presign_s3
 from streamwright.core.serve.rules import PATH_CHARACTERS, SQL_CHARACTERS, confines
 from streamwright.core.serve.service import Service
+from streamwright.core.serve.worker import run_summary
 from streamwright.core.validation.engine import validate_paths
 
 jwt = pytest.importorskip("jwt")
-auth = pytest.importorskip("streamwright.core.serve.auth")
+auth = pytest.importorskip("streamwright.core.http_service.auth")
 rsa = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.rsa")
 ec = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ec")
 
@@ -90,6 +95,21 @@ def test_a_settable_input_in_a_path_needs_a_path_safe_pattern(feed):
     job["spec"]["config"]["client_id"] = {"type": "integer"}
     feed.write_job(job)
     assert "client_feed" in feed.service().jobs
+
+
+def test_a_response_output_returns_no_more_than_the_services_inline_rows(feed):
+    job = feed.job()
+    job["connections"]["caller"] = {"provider": "response"}
+    job["outputs"].append({"name": "lines", "connection": "caller", "step": "rows", "max_rows": 50})
+    feed.write_job(job)
+    with pytest.raises(ServiceError, match=re.escape("outputs[1] (lines) returns up to 50 rows (max_rows), more than "
+                                                     "response.inline_rows (20)")):
+        feed.service(response={"inline_rows": 20})
+    entry = {"manifest": "job.yaml", "principals": ["crm"], "set": {"tenant_id": {"from_claim": "tenant"}},
+             "response": {"inline_rows": 50, "ttl": "2h"}}                     # a job entry overrides it
+    served = feed.service({"client_feed": entry}, response={"inline_rows": 20})
+    assert (served.jobs["client_feed"].entry.inline_rows, served.jobs["client_feed"].entry.response_ttl_seconds) == (
+        50, 7200)
 
 
 def test_a_tenant_input_left_settable_is_refused_where_it_shapes_paths(feed):
@@ -152,7 +172,7 @@ def test_principals_are_api_key_ids_and_digests_are_sha256(feed):
 
 
 def test_principals_are_required_with_auth_and_not_without(feed):
-    with pytest.raises(ServiceError, match=r"`principals` is required: serve\.yaml has an `auth` section"):
+    with pytest.raises(ServiceError, match=r"principals: required: serve\.yaml has an `auth` section"):
         feed.config({"client_feed": {"manifest": "job.yaml", "set": {"tenant_id": {"from_claim": "tenant"}}}})
     # a loopback service without `auth` has one caller, which may call every job
     service = feed.config({"client_feed": {"manifest": "job.yaml", "set": {"tenant_id": {"value": "t1"}}}}, auth={})
@@ -164,6 +184,69 @@ def test_a_job_name_is_a_url_segment(feed, name):
     with pytest.raises(ServiceError, match="a job name is its URL segment"):
         feed.config({name: {"manifest": "job.yaml", "principals": ["crm"],
                             "set": {"tenant_id": {"from_claim": "tenant"}}}})
+
+
+def _network(feed, name, data):
+    (feed.folder / "networks").mkdir(exist_ok=True)
+    (feed.folder / "networks" / name).write_text(yaml.safe_dump(data))
+
+
+def _entry(**changes):
+    return {"manifest": "../job.yaml", "principals": ["crm"], "set": {"tenant_id": {"from_claim": "tenant"}},
+            **changes}
+
+
+def test_included_files_add_job_entries_with_paths_relative_to_themselves(feed):
+    _network(feed, "b.yaml", {"kind": "serve", "jobs": {"b.feed": _entry()}})     # its kind is optional
+    _network(feed, "a.yaml", {"jobs": {"a.feed": _entry(limits={"timeout": "5m"})}})
+    service = feed.config(include=["networks/*.yaml"])
+    assert list(service.jobs) == ["client_feed", "a.feed", "b.feed"]
+    assert service.jobs["a.feed"].manifest == str(feed.folder / "job.yaml")
+    assert service.jobs["a.feed"].timeout_seconds == 300
+    assert service.jobs["a.feed"].where == "networks/a.yaml: jobs.a.feed"
+    # serve.yaml may leave `jobs` to its included files
+    data = yaml.safe_load(feed.serve_yaml().read_text())
+    del data["jobs"]
+    data["include"] = ["networks/a.yaml", "networks/*.yaml"]          # a file matched twice is read once
+    (feed.folder / "serve.yaml").write_text(yaml.safe_dump(data))
+    assert list(load_service(str(feed.folder / "serve.yaml"), environ=feed.environ()).jobs) == ["a.feed", "b.feed"]
+    assert validate_paths([str(feed.folder / "serve.yaml")])[1] == []
+
+
+@pytest.mark.parametrize("network,text", [
+    (None, "include: 'networks/*.yaml' matches no file"),
+    ({"jobs": {"client_feed": _entry()}}, "jobs.client_feed: declared in both serve.yaml and networks/a.yaml"),
+    ({"jobs": {"x": _entry()}, "auth": {}}, "networks/a.yaml: auth: unknown key 'auth' (keys: jobs, kind)"),
+    ({"kind": "console", "jobs": {"x": _entry()}}, "networks/a.yaml: kind: 'console' is not one of serve"),
+    ({"jobs": {"x": _entry()}, "include": ["b.yaml"]}, "networks/a.yaml: include: unknown key"),
+    ({"jobs": {}}, "networks/a.yaml: jobs:"),
+    ({"jobs": {"x": _entry(principals=["nobody"])}}, "networks/a.yaml: jobs.x.principals: 'nobody' is not an "
+                                                      "api_keys id"),
+    ({"jobs": {"x": _entry(limits={"rate": {"requests": 1, "per": "1 minute"}})}}, "networks/a.yaml: jobs.x.limits"),
+    ({"jobs": {"x y": _entry()}}, "networks/a.yaml: jobs.x y: a job name is its URL segment"),
+])
+def test_included_file_problems_name_the_file(feed, network, text):
+    if network is not None:
+        _network(feed, "a.yaml", network)
+    with pytest.raises(ServiceError) as raised:
+        feed.config(include=["networks/*.yaml"])
+    assert text in str(raised.value)
+
+
+def test_a_service_needs_a_job_and_a_named_include_file_must_exist(feed):
+    data = yaml.safe_load(feed.serve_yaml().read_text())
+    del data["jobs"]
+    (feed.folder / "serve.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ServiceError, match="no job is served"):
+        load_service(str(feed.folder / "serve.yaml"), environ=feed.environ())
+    with pytest.raises(ServiceError, match=re.escape("include: 'networks/meta.yaml' matches no file")):
+        feed.config(include=["networks/meta.yaml"])
+
+
+def test_validate_names_the_included_file_of_a_broken_entry(feed):
+    _network(feed, "a.yaml", {"jobs": {"x": _entry(manifest="../missing.yaml")}})
+    issues = validate_paths([str(feed.serve_yaml(include=["networks/a.yaml"]))])[1]
+    assert [issue.message.split(":")[0:2] for issue in issues] == [["networks/a.yaml", " jobs.x"]]
 
 
 def _without_state(feed, bind):
@@ -205,12 +288,12 @@ def test_state_is_a_url_or_a_connection_with_secrets_from_the_environment(feed):
     state = load_service(str(feed.serve_yaml(state={"connection": connection, "schema": "queue"})),
                          environ=environ).state
     assert state.connection["password"] == "p@ss/w:rd" and state.schema == "queue" and state.url is None
-    store = open_queue(state)                     # nothing connects until the store is used
+    store = open_state(state)                     # nothing connects until the store is used
     assert store.target == "postgres connection 'state' (sw@pg:6432/sw), schema queue"
-    with pytest.raises(ValueError, match="provider files cannot hold the run queue"):
-        open_queue(StateSpec(connection={"provider": "files", "roots": ["."]}))
+    with pytest.raises(ValueError, match="provider files cannot hold a state store"):
+        open_state(StateSpec(connection={"provider": "files", "roots": ["."]}))
     with pytest.raises(ValueError, match=r"state\.connection: postgres: needs `database`"):
-        open_queue(StateSpec(connection={"provider": "postgres", "host": "pg", "surprise": 1}))
+        open_state(StateSpec(connection={"provider": "postgres", "host": "pg", "surprise": 1}))
 
 
 def test_sizes():
@@ -325,7 +408,8 @@ def test_queue_purge_and_migrate_need_only_the_state(feed, capsys):
     assert cli.main(["queue", "purge", str(path), "--older-than", "0d"]) == 0
     assert capsys.readouterr().out.startswith("purged 1 run(s)")
     assert service.store.count_requests(("queued", "running", "succeeded", "failed")) == 1
-    (feed.folder / "bad.yaml").write_text("state: {url: 'sqlite:///q.db', schema: x}\njobs: {a: {manifest: m}}\n")
+    (feed.folder / "bad.yaml").write_text("kind: serve\nstate: {url: 'sqlite:///q.db', schema: x}\n"
+                                          "jobs: {a: {manifest: m}}\n")
     assert cli.main(["queue", "purge", str(feed.folder / "bad.yaml")]) == 2
     assert "a URL names its schema" in capsys.readouterr().err
 
@@ -341,3 +425,71 @@ def test_validate_checks_a_serve_yaml_without_its_environment(feed):
     assert "a job name is its URL segment" in validate_paths([str(path)])[1][0].message
     feed.serve_yaml({"client_feed": {"manifest": "missing.yaml", "principals": ["crm"]}})
     assert "missing.yaml is not a valid job" in validate_paths([str(path)])[1][0].message
+
+
+def _exporting(feed, output=None, connection=None):
+    job = feed.job()
+    job["outputs"][0].update({"file_name": "{run_id}.csv", **(output or {})})
+    job["spec"]["config"]["region"]["default"] = "eu"
+    if connection is not None:
+        job["connections"]["out"] = connection
+    feed.write_job(job)
+    return {"manifest": "job.yaml", "principals": ["crm"], "set": {"tenant_id": {"from_claim": "tenant"}}}
+
+
+@pytest.mark.parametrize("output,connection,downloads,text", [
+    ({}, None, {"outputs": ["nope"]}, "downloads.outputs: nope: the job has no output 'nope'"),
+    ({"file_name": "{today}.csv"}, None, {"outputs": ["totals"]}, "needs {run_id}: two requests would write the same"),
+    ({"options": {"file_size_bytes": "1MB"}}, None, {"outputs": ["totals"]}, "file_size_bytes write a folder"),
+    ({}, None, {"outputs": ["totals"], "via": "url"}, "`via: url` is for S3 files"),
+    ({}, {"provider": "gcs", "roots": ["gs://b/x/"]}, {"outputs": ["totals"]}, "give `via: location` for gs://"),
+    ({}, {"provider": "s3", "roots": ["s3://b/x/"], "region": "{{ config.region }}"}, {"outputs": ["totals"]},
+     "the connection's region must be fixed values"),
+    ({}, None, {"outputs": ["totals"], "expires": "8d"}, "downloads.expires: at most 7d"),
+    ({}, {"provider": "files", "roots": ["/srv/exports/{{ config.tenant_id }}"]}, {"outputs": ["totals"]},
+     "the connection's roots must be fixed values"),
+])
+def test_downloads_are_file_outputs_named_per_request_that_serve_can_read(feed, output, connection, downloads, text):
+    entry = dict(_exporting(feed, output, connection), downloads=downloads)
+    with pytest.raises(ServiceError) as raised:
+        feed.service({"client_feed": entry})
+    assert text in str(raised.value)
+
+
+def test_s3_urls_are_signed_with_signature_version_4():
+    # the example of AWS's "Authenticating Requests: Using Query Parameters (AWS Signature Version 4)"
+    url = presign_s3("s3://examplebucket/test.txt", {"region": "us-east-1", "endpoint": "s3.amazonaws.com"},
+                     ("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", None), 86400,
+                     now=datetime.datetime(2013, 5, 24, tzinfo=datetime.UTC))
+    assert url == ("https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential="
+                   "AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&"
+                   "X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature="
+                   "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+    path_style = presign_s3("s3://b/k/a b.csv", {"endpoint": "minio:9000", "url_style": "path", "use_ssl": False},
+                            ("id", "secret", "token"), 60)
+    assert path_style.startswith("http://minio:9000/b/k/a%20b.csv?") and "X-Amz-Security-Token=token" in path_style
+
+
+def test_a_served_response_has_a_fixed_max_rows_and_a_fan_out_download_names_each_pass(feed):
+    job = feed.job()
+    job["spec"]["config"]["n"] = {"type": "integer", "default": 10}
+    job["connections"]["caller"] = {"provider": "response"}
+    job["outputs"].append({"name": "lines", "connection": "caller", "step": "rows", "max_rows": "{{ config.n }}"})
+    feed.write_job(job)
+    with pytest.raises(ServiceError, match=r"outputs\[1\] \(lines\): a served response output's max_rows is a number"):
+        feed.service()
+    fan_out = {"outputs": [{"name": "o", "connection": "c", "step": "s", "path": "x", "format": "csv",
+                            "file_name": "{run_id}.csv"}],
+               "connections": {"c": {"provider": "files", "roots": ["/srv"]}}, "runtime": {"fan_out": {"over": "a"}}}
+    _, problems = download_targets(Downloads(("o",), "stream", 900, 86400), fan_out, "/srv", "jobs.j")
+    assert problems == ["jobs.j.downloads.outputs: o: with runtime.fan_out, its file_name or layout also needs "
+                        "{batch_id}: the passes of a request would write the same file"]
+
+
+def test_a_served_run_returns_at_most_inline_rows_per_response():
+    result = types.SimpleNamespace(exit_code=0, lock_skipped=False, job_name="j", batches=[], outputs={}, rejected={},
+                                   apply_outputs=set(), skipped=set(), fan_out=None, locations={}, responses={
+                                       "r": {"rows": [{"a": 1}, {"a": 2}], "total": 2, "complete": True,
+                                             "truncated": False}})
+    assert run_summary(result, inline_rows=1)["responses"]["r"] == {"rows": [{"a": 1}], "total": 2,
+                                                                    "complete": False, "truncated": True}

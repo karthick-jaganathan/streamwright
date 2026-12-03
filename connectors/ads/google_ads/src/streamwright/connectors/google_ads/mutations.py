@@ -127,7 +127,7 @@ def _element(connection: client.GoogleAdsConnection, type_name: str, row: Mappin
     return element
 
 
-Problem = tuple[str, str]                                   # (error code, message)
+Problem = tuple[str, str, dict[str, str]]                   # (error code, message, client.error_details)
 
 
 def _failures(connection: client.GoogleAdsConnection,
@@ -149,19 +149,21 @@ def _failures(connection: client.GoogleAdsConnection,
         for error in failure_type.deserialize(detail.value).errors:
             index = client.operation_index(error)
             if index is not None:
-                located.setdefault(index, []).append((client.error_code(error), client.located_message(error)))
+                located.setdefault(index, []).append((client.error_code(error), client.located_message(error),
+                                                      client.error_details(error)))
             else:
-                loose.append((client.error_code(error), error.message))
+                loose.append((client.error_code(error), error.message, client.error_details(error)))
     if not located and not loose:
         loose.append((code_pb2.Code.Name(status.code) if status.code in code_pb2.Code.values() else "PARTIAL_FAILURE",
-                      status.message or "partial failure"))
+                      status.message or "partial failure", {}))
     return located, loose
 
 
 def _failed(problems: Sequence[Problem], *, unlocated: bool = False) -> RowResult:
-    """A row's failure: the first problem's code, every problem's message."""
+    """A row's failure: the first problem's code and details (category, field), every problem's message."""
     prefix = "Google rejected it without locating the operation: " if unlocated else ""
-    return RowResult.failed(problems[0][0], prefix + "; ".join(message for _, message in problems))
+    return RowResult.failed(problems[0][0], prefix + "; ".join(problem[1] for problem in problems),
+                            problems[0][2] or None)
 
 
 def _empty(item: Any) -> bool:
@@ -232,7 +234,7 @@ def apply_rows(connection: client.GoogleAdsConnection, service: str, method: str
                 results[position] = _failed(located[index])
             elif failures is not None and (loose if validate_only else _empty(item)):
                 # a failed operation's result is empty (Google): never applied with nothing to show
-                results[position] = _failed(loose or [("PARTIAL_FAILURE", "Google returned no result for it")],
+                results[position] = _failed(loose or [("PARTIAL_FAILURE", "Google returned no result for it", {})],
                                             unlocated=True)
             elif validate_only:
                 results[position] = RowResult.applied({"validate_only": True})

@@ -19,6 +19,7 @@
 
 import json
 import os
+import re
 
 import duckdb
 import pytest
@@ -182,3 +183,91 @@ def test_partition_by_writes_hive_folders(tmp_path):
 def test_outputs_a_writer_cannot_honour_are_rejected_before_running(tmp_path, output):
     with pytest.raises(JobInvalidError):
         run_job(_job(tmp_path, output))
+
+
+def _respond(tmp_path, *outputs, **output):
+    job = _job(tmp_path, {"connection": "lake", "path": "one.csv", "format": "csv", "mode": "error"})
+    job["connections"]["caller"] = {"provider": "response"}
+    response = {key: value for key, value in dict({"name": "back", "connection": "caller", "step": "data"},
+                                                  **output).items() if value is not None}
+    job["outputs"] = [response, *outputs, *job["outputs"]]
+    return job
+
+
+def test_a_response_output_returns_its_rows_in_order_up_to_max_rows_and_stores_none(tmp_path):
+    result = _run(_respond(tmp_path, {"name": "count", "connection": "caller", "sql": "SELECT count(*) AS n FROM data"},
+                           step=None, sql="SELECT id, country FROM data ORDER BY id DESC", max_rows=2))
+    assert result.responses == {
+        "back": {"rows": [{"id": 3, "country": "US"}, {"id": 2, "country": "CA"}], "total": 3, "complete": False,
+                 "truncated": True},
+        "count": {"rows": [{"n": 3}], "total": 1, "complete": True, "truncated": False}}
+    assert result.outputs == {"back": 3, "count": 1, "out": 3} and set(result.locations) == {"out"}
+    with duckdb.connect() as con:                     # the receipts hold the counts, never the rows
+        details = con.execute("SELECT string_agg(details, ' ') FROM sqlite_scan(?, 'sw_receipts')",
+                              [str(tmp_path / "state.db")]).fetchone()[0]
+    assert '"rows": 3' in details and "CA" not in details
+
+
+def test_a_resumed_batch_computes_its_responses_again(tmp_path):
+    (tmp_path / "lake").mkdir()
+    (tmp_path / "lake" / "one.csv").write_text("taken")               # mode error: the file output fails
+    job = _respond(tmp_path)
+    first = run_job(job)
+    assert first.exit_code == 1 and first.responses["back"]["total"] == 3
+    (tmp_path / "lake" / "one.csv").unlink()
+    again = run_job(job, failed_job_policy="retry", resume_only=True)
+    assert again.exit_code == 0 and again.batches == first.batches    # the same batch, resumed
+    assert again.responses["back"]["rows"][0] == {"id": 1, "country": "US", "v": "a"}
+
+
+def test_response_values_are_redacted_and_written_as_json_lines(tmp_path, capsys):
+    job = _respond(tmp_path, step=None, sql="SELECT id, 'key=tok-s3cr3t' AS token, DATE '2026-11-28' AS day "
+                                            "FROM data ORDER BY id LIMIT 1")            # a secret's value in the data
+    job["spec"] = {"secrets": {"token": {"type": "string"}}}
+    path = tmp_path / "job.yaml"
+    path.write_text(yaml.safe_dump(job))
+    rows, summary = tmp_path / "rows.jsonl", tmp_path / "summary.json"
+    os.environ["STREAMWRIGHT_SECRET_TOKEN"] = "tok-s3cr3t"
+    try:
+        assert main(["run", str(path), "--response", str(rows), "--summary", str(summary)]) == 0
+    finally:
+        del os.environ["STREAMWRIGHT_SECRET_TOKEN"]
+    assert [json.loads(line) for line in rows.read_text().splitlines()] == [
+        {"output": "back", "row": {"id": 1, "token": "key=***", "day": "2026-11-28"}}]
+    assert json.loads(summary.read_text())["responses"]["back"]["total"] == 1
+    assert "tok-s3cr3t" not in summary.read_text()
+    assert main(["run", str(path), "--response", str(tmp_path / "missing" / "rows.jsonl")]) == 2
+    assert "--response" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("output,text", [
+    ({"connection": "caller", "mode": "append"}, "response outputs take no `mode`: nothing is written"),
+    ({"connection": "caller", "path": "x.csv"}, "response outputs do not use `path`"),
+    ({"connection": "caller", "max_rows": 0}, "max_rows"),
+    ({"connection": "wh", "table": "t", "mode": "append", "max_rows": 5}, "table writes do not use `max_rows`"),
+])
+def test_response_outputs_take_only_their_keys(tmp_path, output, text):
+    job = _job(tmp_path, output)
+    job["connections"]["caller"] = {"provider": "response"}
+    with pytest.raises(JobInvalidError, match=re.escape(text)):
+        run_job(job)
+
+
+def test_response_values_that_json_cannot_hold_are_null(tmp_path):
+    sql = "SELECT 1 / 0 AS ratio, 0 / 0 AS empty, [1.5, 'inf'::DOUBLE] AS xs"
+    result = _run(_respond(tmp_path, step=None, sql=sql))
+    assert result.responses["back"]["rows"] == [{"ratio": None, "empty": None, "xs": [1.5, None]}]
+
+
+def test_a_named_run_answers_only_for_the_batches_it_made(tmp_path):
+    (tmp_path / "lake").mkdir()
+    (tmp_path / "lake" / "one.csv").write_text("taken")               # the first request's file output fails
+    job = _respond(tmp_path)
+    assert run_job(job, run_id="run_a").exit_code == 1
+    (tmp_path / "lake" / "one.csv").unlink()
+    other = run_job(job, run_id="run_b", failed_job_policy="retry", resume_only=True)
+    assert other.exit_code == 0 and len(other.batches) == 1            # it finished run_a's batch ...
+    assert other.responses == {} and other.locations == {}            # ... and shows its caller none of it
+    (tmp_path / "lake" / "one.csv").unlink()
+    again = run_job(job, run_id="run_a")                               # a new batch of its own: answered
+    assert again.exit_code == 0 and again.responses["back"]["total"] == 3

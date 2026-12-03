@@ -64,9 +64,13 @@ requests ─▶ a table per request ─▶ transform: named SQL steps ─▶ exp
 # source.yaml: what the streams share
 kind: source
 name: <source name>
-spec:      # inputs: config (visible) and secrets (redacted), with types and defaults
+timezone:  # optional: the day `today` is, e.g. "{{ config.timezone }}" (default UTC)
+spec:      # inputs: config (visible) and secrets (redacted), with types and defaults; lookups that give inputs values
 auth:      # how to authenticate: oauth2_refresh_token | api_key | bearer | basic | <connector provider>
 http:      # optional defaults for HTTP streams: base_url, headers, params_encoding, paginator, records, rate_limit, retry
+macros:    # optional: .sql files of CREATE MACRO statements the steps call by name
+connections:  # optional: the databases its lookups query and its state store lives in (as a DuckDB job's)
+runtime:   # optional: threads and memory_limit of the streams' DuckDB (default 1 and 1GB); state: the runs' state store
 ```
 
 ```yaml
@@ -76,6 +80,7 @@ incremental:   # cursor field, start, window size, lookback
 requests:      # named requests: http | sdk (connector) | async_job, each with its paginator, records and partitions
 transform:     # mode (page | run) and steps: named SQL (DuckDB) queries over the requests and earlier steps
 export:        # export name -> {step, primary_key}: the output tables
+runtime:       # optional: this stream's threads and memory_limit (replacing source.yaml's)
 ```
 
 A small source can instead be one file: `source.yaml`'s keys plus `streams`, a list with a `name` on each stream.
@@ -128,6 +133,16 @@ auth:
   refresh_token: "{{ secrets.refresh_token }}"
   login_customer_id: "{{ config.login_customer_id }}"
   api_version: v25
+
+macros: [macros.sql]                   # status_name(...) and from_micros(...), which the streams call
+```
+
+The streams share two macros, kept in the source's `macros.sql`:
+
+```sql
+-- google_ads/macros.sql
+CREATE MACRO status_name(status) AS MAP {'ENABLED': 'active', 'PAUSED': 'paused', 'REMOVED': 'removed'}[status];
+CREATE MACRO from_micros(micros) AS round(micros::BIGINT * 0.000001, 2);
 ```
 
 The legacy campaign connector + serializer pair, as one stream: the request reads each customer's campaigns, and one
@@ -176,19 +191,18 @@ transform:
                record->>'$.customer.remarketing_setting.google_global_site_tag'     AS google_global_site_tag,
                record->>'$.campaign.id'                                             AS campaign_id,
                record->>'$.campaign.name'                                           AS campaign_name,
-               CASE record->>'$.campaign.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS status,
+               status_name(record->>'$.campaign.status')                            AS status,
                record->>'$.campaign.advertising_channel_type'                       AS advertising_channel_type,
                record->>'$.campaign.bidding_strategy_type'                          AS bidding_strategy_type,
                (record->>'$.campaign.start_date_time')::TIMESTAMP::DATE             AS start_date,
                (record->>'$.campaign.end_date_time')::TIMESTAMP::DATE               AS end_date,
                record->>'$.campaign_budget.id'                                      AS budget_id,
-               round((record->>'$.campaign_budget.amount_micros')::BIGINT * 0.000001, 2) AS budget_amount,
-               round((record->>'$.campaign.target_cpa.target_cpa_micros')::BIGINT * 0.000001, 2) AS target_cpa,
+               from_micros(record->>'$.campaign_budget.amount_micros')              AS budget_amount,
+               from_micros(record->>'$.campaign.target_cpa.target_cpa_micros')      AS target_cpa,
                round((record->>'$.campaign.target_roas.target_roas')::DOUBLE, 2)    AS target_roas,
                coalesce((record->>'$.metrics.impressions')::BIGINT, 0)              AS impressions,
                coalesce((record->>'$.metrics.clicks')::BIGINT, 0)                   AS clicks,
-               coalesce(round((record->>'$.metrics.cost_micros')::BIGINT * 0.000001, 2), 0) AS cost,
+               coalesce(from_micros(record->>'$.metrics.cost_micros'), 0)           AS cost,
                coalesce(round((record->>'$.metrics.conversions')::DOUBLE, 2), 0)    AS conversions,
                coalesce(round((record->>'$.metrics.conversions_value')::DOUBLE, 2), 0) AS conversion_value,
                coalesce(round(clicks / nullif(impressions, 0), 6), 0)               AS ctr,
@@ -236,12 +250,11 @@ transform:
         SELECT record->>'$.customer.id'                                  AS customer_id,
                record->>'$.campaign.id'                                  AS campaign_id,
                record->>'$.campaign.name'                                AS campaign_name,
-               CASE record->>'$.campaign.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS status,
+               status_name(record->>'$.campaign.status')                 AS status,
                (record->>'$.segments.date')::DATE                        AS date,
                coalesce((record->>'$.metrics.impressions')::BIGINT, 0)   AS impressions,
                coalesce((record->>'$.metrics.clicks')::BIGINT, 0)        AS clicks,
-               coalesce(round((record->>'$.metrics.cost_micros')::BIGINT * 0.000001, 2), 0) AS cost,
+               coalesce(from_micros(record->>'$.metrics.cost_micros'), 0) AS cost,
                round(clicks / nullif(impressions, 0), 6)                 AS ctr
         FROM raw_campaign_performance
 export:
@@ -299,8 +312,7 @@ transform:
         SELECT record->>'$.customer.id'   AS customer_id,
                record->>'$.campaign.id'   AS campaign_id,
                record->>'$.campaign.name' AS campaign_name,
-               CASE record->>'$.campaign.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS campaign_status
+               status_name(record->>'$.campaign.status') AS campaign_status
         FROM raw_campaigns
     - name: ad_group_rows
       select: |
@@ -308,8 +320,7 @@ transform:
                record->>'$.campaign.id'   AS campaign_id,
                record->>'$.ad_group.id'   AS ad_group_id,
                record->>'$.ad_group.name' AS ad_group_name,
-               CASE record->>'$.ad_group.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS ad_group_status
+               status_name(record->>'$.ad_group.status') AS ad_group_status
         FROM raw_ad_groups
     - name: ad_group_hierarchy
       select: |
@@ -1134,6 +1145,45 @@ with a `type` (`string`, `integer`, `number`, `boolean`, `date`, `list`), `requi
 and platform UI forms; secrets are redacted everywhere. SQL steps read config values as `$name` parameters (see
 [`transform`](#transform-sql-steps)).
 
+An optional `timezone` sets the day `today` is, which relative dates, incremental windows and dates in file paths count
+from: an IANA name (default UTC), or exactly `"{{ config.NAME }}"` of a string input, so each client's run sets it
+(`--set timezone=America/New_York`). The input is resolved first (from `--set`, `--config` or its default), then the
+other inputs with that `today`.
+
+An optional `macros` lists `.sql` files of `CREATE MACRO name(parameters) AS expression` statements, relative to the
+source's folder (`macros: [macros.sql]`): every stream's steps call them by name (`from_micros(record->>'cost')`).
+Only scalar macros: a body uses its parameters, built-in functions and the macros made before it, reads no table and
+calls nothing a step may not; a parameter's default is a literal; a name is used once and is not a DuckDB function's.
+`streamwright validate` checks the files and compiles the steps with them (core.sql.macros).
+
+An input can take its value from a lookup, as a DuckDB job's does (`jobs/duckdb/guide.md`): `spec.lookups` holds
+lookups of type `database` (a query on a connection of `connections`), `command`, `function`, `aws_secretsmanager`
+and `sql`, and an input's `lookup: {from: NAME, field: COLUMN}` binds it to one. Each lookup runs once per run before
+anything connects, unless every input it serves is given explicitly (`--set`, `--config`, `--secrets`,
+`STREAMWRIGHT_SECRET_*`). A database row can be decrypted or decoded with `transforms` (`builtin` base64, hex or
+json, a `command` that reads the value on stdin, or a Python `function`); a command or function runs only with
+`--allow-lookup-exec`. Every looked-up secret is redacted. `connections` are the databases (`provider`: postgres,
+mysql, sqlite or duckdb, with a connection's keys; credentials only as `{{ secrets.NAME }}`). A files listing is a
+job's, and runtime.fan_out (a run per item) is not a source's: a source run is one pass.
+
+```yaml
+spec:
+  config:
+    account_id: {type: string}
+  secrets:
+    token: {type: string, lookup: {from: creds, field: token}}
+  lookups:
+    creds:
+      type: database
+      connection: creds_db
+      query: SELECT token_enc FROM accounts WHERE account_id = :account
+      params: {account: "{{ config.account_id }}"}
+      transforms:
+        token: {type: command, command: [decrypt-token], stdin: "{{ row.token_enc }}"}
+connections:
+  creds_db: {provider: postgres, host: db.internal, database: creds, user: reader, password: "{{ secrets.db_password }}"}
+```
+
 ### References: `{{ ... }}`
 
 - Scopes: `config`, `secrets` (only inside `auth`), `partition`, `window` (`start`, `end`), `response` (paginators),
@@ -1179,7 +1229,7 @@ each key it sets, see [Errors, retries and rate limits](#errors-retries-and-rate
 | Key | Meaning |
 |---|---|
 | `retry` | Default retry policy (`max_attempts`, `max_delay`, `backoff`, `codes`) |
-| `rate_limit` | Default rate limit (`requests` per `per`, e.g. `{requests: 10, per: 1s}`), shared by the source's streams |
+| `rate_limit` | Default rate limit (`requests` per `per`, e.g. `{requests: 10, per: 1s}`), shared by the source's streams; `shared_by` shares it further (see Errors, retries and rate limits) |
 
 ### `requests`
 
@@ -1400,8 +1450,10 @@ transform:
   tables and earlier steps (and its own `WITH` queries, which have plain names that are not those of DuckDB's tables
   and views, such as `pg_settings`, or of the tables the step can read) and the table functions `range`,
   `generate_series`, `unnest`, `json_each` and `json_tree`; no files, network, extensions, settings or logs; 1 thread
-  and 1 GB of memory, spilling to a private temporary folder that is removed after the run. In `page` mode the steps
-  of one page get 60 seconds, and each step makes at most 1,000,000 rows; in `run` mode each step gets 10 minutes.
+  and 1 GB of memory by default (`runtime: {threads, memory_limit}` in source.yaml sets every stream's, a stream's
+  own `runtime` replaces them key by key: a stream with other limits gets its own DuckDB), spilling to a private
+  temporary folder that is removed after the run. In `page` mode the steps of one page get 60 seconds, and each step
+  makes at most 1,000,000 rows; in `run` mode each step gets 10 minutes.
 - In `page` mode a step that fails (e.g. a cast) fails its window like a failed request (`on_partition_error`). In
   `run` mode it fails the run, naming the stream and the step (`stream 'x': step 'y': ...`). `TRY_CAST` turns values
   that do not convert into null.
@@ -1416,7 +1468,7 @@ git tag `fields-dsl`):
 |---|---|
 | a nested value as text (`from`, `type: string`) | `record->>'$.campaign.id' AS campaign_id` |
 | a number with a default (`type: integer`, `default`) | `coalesce((record->>'$.metrics.clicks')::BIGINT, 0) AS clicks` |
-| micros to money (`currency`) | `round((record->>'$.metrics.cost_micros')::BIGINT * 0.000001, 2) AS cost` (exact) |
+| micros to money (`currency`) | `from_micros(record->>'$.metrics.cost_micros') AS cost` (exact) |
 | a mapping (`enum`) | `CASE record->>'status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused' END AS status` (other values: null) |
 | a date from a date-time (`type: date`) | `(record->>'start_date_time')::TIMESTAMP::DATE AS start_date` |
 | a ratio of other columns (`derive: ratio`) | `round(clicks / nullif(impressions, 0), 6) AS ctr` |
@@ -1485,7 +1537,9 @@ and it is retried when one of them is in the connector's `retry_codes` (declared
 its guide). A stream's `retry.codes` replace those defaults: then only the listed codes are
 retried (compared as text, so `613` and `"613"` match), and codeless failures such as a dropped connection are still
 retried. A streamed SDK response that fails after records were read is not retried. The source's `policy.rate_limit` is shared by all of the
-source's streams; a stream's own `policy.rate_limit` replaces it for that stream. A stream's `policy.timeout` (seconds,
+source's streams; a stream's own `policy.rate_limit` replaces it for that stream. A `rate_limit` with `shared_by` (a
+value or a template such as `{{ config.login_customer_id }}`) is one limiter for every limit of the connector with the
+same value in the run (and, in a job, its fan-out passes). A stream's `policy.timeout` (seconds,
 or a duration like `30s`) bounds each HTTP call.
 
 This is the one *execution policy* vocabulary of connector contract v1.2 §6a, written in a `policy:` group everywhere
@@ -1561,6 +1615,23 @@ When an output is written, it logs one line per export on `streamwright.output`,
 `loaded acme_google.campaigns: 29 rows (merge on customer_id, campaign_id)`. A failed run writes no files and loads
 no tables.
 
+### State store: `runtime.state`
+
+Without it, a run's bookmarks are a file: `--state FILE` reads them, and a file output writes `state.json` (a
+warehouse output keeps them in its own table). With `runtime.state` in `source.yaml` (never in a stream), the runs
+keep their bookmarks in a state store, as a DuckDB job keeps its own: `sqlite: FILE` (relative to the source's folder)
+or `connection: NAME` (a postgres or mysql connection of `connections`) and its `schema`. Its history is the job
+named after the source: `streamwright state runs` and the console show each run, failed ones too, with its batch and
+a receipt per export. `scope` (e.g. `account:{{ config.account_id }}`) keeps the bookmarks of runs with other
+inputs apart; one run of a source and scope goes at a time (another is busy: exit 75).
+
+A run starts from the bookmarks of the scope's last completed run, those of `--state FILE` (when given) replacing
+them stream by stream (else, with none yet, from a warehouse output's own); it saves its bookmarks once its output is
+closed. A run that stopped leaves its batch unfinished: the next abandons it, and starts from the last completed
+bookmarks. While a SQLite file is not there, runs keep their bookmarks as without runtime.state (with a warning);
+`apply_migrations: true`, `--apply-state-migrations` or `streamwright state migrate` create it. A database connection
+that fails fails the run, as does a store whose batches of the source's name are a job's.
+
 ### Logging and run summary
 
 Logs go to stderr, through Python's standard logging: named loggers and standard levels. `streamwright.source` logs the
@@ -1584,6 +1655,12 @@ Every line is redacted (see [Security](#security)).
 partitions, windows, pages, requests per request, retries, records read, records written per export and duration),
 `outputs` (one entry per export: its records, and its file and size or its table), `state` (the bookmarks) and, when
 the run failed, `error` (redacted and cut as log lines are).
+
+A run's lines carry its request id, its id in the run history. With `--log-dir DIR` (or `STREAMWRIGHT_LOG_DIR`), as a
+job's run, it also keeps its log in a file of its own (`DIR/YYYY/MM/DD/<source>.<run id>.<time>.log`, JSON lines;
+`--log-max-size`, `--log-retention`), whose first lines say when it started, its process id and the command, and whose
+last its exit code, `Succeeded.` or `Failed.`, when it finished and how long it took; these lines are logged on
+`streamwright.jobs.run_log`, on stderr too. With `runtime.state` the store records where the file is, for the console.
 
 ## Security
 

@@ -26,6 +26,7 @@ from streamwright.core.engine.sql.ordering import RunOrdering
 from streamwright.core.engine.sql.sandbox import Sandbox
 from streamwright.core.engine.sql.stream_plan import StreamPlan, partition_fields
 from streamwright.core.engine.sql.tables import MODES, _path_text, param_type
+from streamwright.core.sql.macros import load_macros
 
 __all__ = [
     "SourcePlan",
@@ -145,24 +146,25 @@ class SourcePlan(StreamCompilation, RunOrdering):
                                                                                  for _, step in plan.steps]
 
 
-def plan_source(source):
+def plan_source(source, macros=None):
     """
-    A source's SourcePlan (its problems, and what runs for a selection, in which order), made in its own DuckDB. The
-    source is written in the source grammar (config.grammar); the plan reads a translated copy.
+    A source's SourcePlan (its problems, and what runs for a selection, in which order), made in its own DuckDB with
+    its macros: `macros` (core.sql.macros.Macros), else what its `macros:` files make (raises MacroError). The source
+    is written in the source grammar (config.grammar); the plan reads a translated copy.
     """
-    sandbox = Sandbox()
+    sandbox = Sandbox(macros=load_macros(source.get("macros")) if macros is None else macros)
     try:
         return SourcePlan(sandbox, grammar.to_internal(copy.deepcopy(source)))
     finally:
         sandbox.close()
 
 
-def check_source(source):
+def check_source(source, macros=None):
     """
     DuckDB checks of a source's streams before any request (SourcePlan): findings are (path, message) with paths into
     the source, such as ("streams", 2, "transform", "steps", 0, "select"), so streamwright validate reports file and
-    line.
+    line. `macros`: as plan_source's.
     """
     if not any(isinstance(stream, dict) for stream in source.get("streams") or []):
         return []
-    return plan_source(source).problems
+    return plan_source(source, macros).problems

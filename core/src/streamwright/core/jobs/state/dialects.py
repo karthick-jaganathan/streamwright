@@ -73,6 +73,7 @@ class Dialect:
     # statement, which must fit max_allowed_packet (4 MB by default on MySQL 5.7, often less on managed servers)
     max_statement_bytes = 1_000_000
     begin = None                      # explicit DB-API transaction statement, when the driver needs one
+    read_begin = None                 # a read-only store's, when it differs (None: `begin`)
     share_lock = ""                   # on the fencing read: blocks a lease takeover until the writer commits
     update_lock = ""                  # on the lease read in acquire_lease
     migration_lock = ""               # transaction-scoped lock held while schema migrations are applied
@@ -116,6 +117,16 @@ class Dialect:
         """The database time `parameter` seconds from now."""
         raise NotImplementedError
 
+    def ago(self, parameter):
+        """The database time `parameter` seconds ago."""
+        raise NotImplementedError
+
+    def tables_query(self, schema, catalog=None):
+        """(SELECT of the names of the tables in `schema`, its parameters): what a store has (its migrations' check)."""
+        if schema is None:
+            return "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()", ()
+        return "SELECT table_name FROM information_schema.tables WHERE table_schema = ?", (schema,)
+
     def namespace(self, schema, catalog=None):
         """How table names are qualified: (prefix before the table name, the CREATE SCHEMA statement or None)."""
         if schema is None:
@@ -147,9 +158,13 @@ class SqliteDialect(Dialect):
     now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
     max_parameters = 10_000 if sqlite3.sqlite_version_info >= (3, 32, 0) else 999    # SQLITE_MAX_VARIABLE_NUMBER
     begin = "BEGIN IMMEDIATE"         # take the write lock before reading the lease
+    read_begin = "BEGIN"              # a reader takes no write lock (a running job's writes go on)
 
     def expires_in(self, parameter):
         return "strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now', '+' || %s || ' seconds')" % parameter
+
+    def ago(self, parameter):
+        return "strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now', '-' || %s || ' seconds')" % parameter
 
     def json_text(self, column, key):
         return "json_extract(%s, '$.%s')" % (column, key)
@@ -162,6 +177,9 @@ class SqliteDialect(Dialect):
         if not _IDENT.match(schema):
             raise ValueError("invalid state schema name %r" % (schema,))
         return schema + "_", None
+
+    def tables_query(self, schema, catalog=None):
+        return "SELECT name FROM sqlite_master WHERE type = 'table'", ()     # its sw_* tables are unprefixed
 
     def update_from_rows(self, update, rows):
         # SQLite plans an UPDATE ... FROM a list of rows target-first: each of the batch's rows scans the list (rows x
@@ -189,6 +207,9 @@ class PostgresDialect(Dialect):
 
     def expires_in(self, parameter):
         return "now() + make_interval(secs => %s)" % parameter
+
+    def ago(self, parameter):
+        return "now() - make_interval(secs => %s)" % parameter
 
 
 class MySQLDialect(Dialect):
@@ -225,6 +246,9 @@ class MySQLDialect(Dialect):
     def expires_in(self, parameter):
         return "DATE_ADD(UTC_TIMESTAMP(6), INTERVAL %s SECOND)" % parameter
 
+    def ago(self, parameter):
+        return "DATE_SUB(UTC_TIMESTAMP(6), INTERVAL %s SECOND)" % parameter
+
     def timestamp_parameter(self, when):
         return when.astimezone(datetime.UTC).replace(tzinfo=None)
 
@@ -253,6 +277,15 @@ class DuckDBDialect(Dialect):
 
     def expires_in(self, parameter):
         return "now() + to_seconds(CAST(%s AS BIGINT))" % parameter
+
+    def ago(self, parameter):
+        return "now() - to_seconds(CAST(%s AS BIGINT))" % parameter
+
+    def tables_query(self, schema, catalog=None):
+        found, parameters = super().tables_query(schema)
+        if catalog is None:
+            return found + " AND table_catalog = current_database()", parameters
+        return found + " AND table_catalog = ?", (*parameters, catalog)
 
 
 DIALECTS = MappingProxyType({"sqlite": SqliteDialect, "postgres": PostgresDialect, "mysql": MySQLDialect,

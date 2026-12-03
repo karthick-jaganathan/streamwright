@@ -29,7 +29,8 @@ VERSION = "1"
 SUPPORTED_VERSIONS = ("1", "1.0")
 KIND = "source"
 
-TOP_LEVEL_KEYS = ("version", "kind", "name", "description", "spec", "auth", "http", "policy", "export", "streams")
+TOP_LEVEL_KEYS = ("version", "kind", "name", "description", "timezone", "spec", "auth", "http", "policy", "export",
+                  "macros", "connections", "runtime", "streams")
 REQUIRED_TOP_LEVEL_KEYS = ("kind", "name", "streams")
 EXTENSION_PREFIX = "x-"  # free-form top-level keys, e.g. to hold YAML anchors
 
@@ -40,11 +41,12 @@ DURATION_PATTERN = r"^[0-9]+[smhd]$"
 # * inputs
 # * ------
 INPUT_SECTIONS = ("config", "secrets")
+SPEC_KEYS = (*INPUT_SECTIONS, "lookups")  # spec.lookups: values fetched at run time for inputs bound to them
 INPUT_TYPES = ("string", "integer", "number", "boolean", "date", "list")
 LIST_ITEM_TYPES = ("string", "integer", "number", "boolean", "date")
 # enum, pattern, minimum, maximum, max_length: the values an input accepts (a list input: each item)
 INPUT_CONSTRAINTS = ("enum", "pattern", "minimum", "maximum", "max_length")
-INPUT_KEYS = ("type", "items", "required", "default", "description", *INPUT_CONSTRAINTS)
+INPUT_KEYS = ("type", "items", "required", "default", "description", "lookup", *INPUT_CONSTRAINTS)
 
 # * ----
 # * auth
@@ -66,7 +68,8 @@ SECRET_KEY_HINTS = ("secret", "token", "password")  # auth keys whose literal va
 # the key sets of `http`, streams and request items below are that shape's. A group's name stays known, for
 # suggestions.
 HTTP_KEYS = ("base_url", "headers", "rate_limit", "retry", "paginator", "records", "params_encoding")
-RATE_LIMIT_KEYS = ("requests", "per")
+RATE_LIMIT_KEYS = ("requests", "per", "shared_by")
+RATE_LIMIT_REQUIRED = ("requests", "per")
 # not `on`: YAML 1.1 reads the key `on` as the boolean true
 RETRY_KEYS = ("codes", "max_attempts", "backoff", "max_delay")
 BACKOFF_TYPES = ("exponential", "constant")
@@ -77,8 +80,14 @@ BACKOFF_TYPES = ("exponential", "constant")
 # a stream reads its own `requests` (each one a table named after it), shapes them with the SQL `steps` of its
 # `transform` and writes the steps its `export` names
 STREAM_KEYS = ("kind", "name", "description", "partitions", "incremental", "requests", "transform", "export",
-               "on_partition_error", "on_error", "retry", "rate_limit", "timeout", "policy")
+               "on_partition_error", "on_error", "retry", "rate_limit", "timeout", "policy", "runtime")
 REQUIRED_STREAM_KEYS = ("name", "requests", "transform", "export")
+# `runtime` (source.yaml: every stream's; a stream's own replaces them key by key): the DuckDB its SQL runs in;
+# source.yaml's `state` also: the store of its runs' bookmarks (validation.job_parts)
+RUNTIME_KEYS = ("threads", "memory_limit")
+SOURCE_RUNTIME_KEYS = (*RUNTIME_KEYS, "state")
+# what DuckDB's memory_limit takes: a size with a unit (512MB, 1.5GB, 2GiB, 4G) or a share of the memory (80%)
+MEMORY_LIMIT_PATTERN = r"^[0-9]+(\.[0-9]+)?\s*([KkMmGgTt]([Ii]?[Bb])?|%)$"
 REQUEST_COLUMNS = ("record", "partition", "config", "window_start", "window_end", "today")  # of each request's table
 # fail (raise), skip (tolerate and mark the stream partial), warn (tolerate without marking it partial)
 ERROR_POLICIES = ("fail", "skip", "warn")

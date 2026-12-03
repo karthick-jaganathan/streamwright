@@ -17,12 +17,13 @@
 
 """Table sw_events: the transactional outbox: publish outputs' events and apply outputs' row operations."""
 
-from sqlalchemy import BigInteger, Column, DateTime, Index, Integer, PrimaryKeyConstraint, String, Table, Text
+from sqlalchemy import BigInteger, Column, Index, Integer, PrimaryKeyConstraint, String, Table, Text
 
 from streamwright.core.jobs.state.tables.base import (
     JSON_TYPE,
     KEY_LEN,
     STATUS_LEN,
+    TIMESTAMP_TYPE,
     created_at_column,
     metadata,
     updated_at_column,
@@ -41,7 +42,7 @@ sw_events = Table(
     Column("payload", JSON_TYPE, nullable=False, comment="Serialized JSON event message body to be dispatched."),
     Column("status", String(STATUS_LEN), nullable=False,
            comment="Dispatch status: pending, sent (an event), in_flight, applied or failed (an apply row)."),
-    Column("sent_at", DateTime(timezone=True), nullable=True,
+    Column("sent_at", TIMESTAMP_TYPE, nullable=True,
            comment="Timestamp when the event was confirmed delivered to the target destination."),
     Column("attempts", Integer, nullable=False, server_default="0",
            comment="Apply rows: how many calls carried the row (a call is recorded before it is made)."),

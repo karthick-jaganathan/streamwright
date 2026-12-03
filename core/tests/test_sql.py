@@ -22,14 +22,17 @@ import logging
 import os
 import time
 from decimal import Decimal
+from textwrap import dedent
 from types import MappingProxyType
 
 import pytest
 import yaml
 
 from streamwright.core import cli
+from streamwright.core.config.loader import SourceFilesError, read_source_text
 from streamwright.core.engine import sql
 from streamwright.core.engine.runner import SourceError, SourceRunner, partition_key
+from streamwright.core.engine.sql.inspection import describe_stream
 from streamwright.core.runtime.logs import LogSetup
 from streamwright.core.sdk.testing import MemoryOutput, page_stream
 
@@ -431,3 +434,24 @@ def test_a_steps_table_is_replaced_in_one_statement_and_gone_when_its_query_fail
     finally:
         sandbox.close()
         setup.close()
+
+
+def test_a_stream_of_a_source_text_is_described_with_its_primary_key_check():
+    text = dedent("""
+        kind: source
+        name: shop
+        http: {base_url: "https://api.example.com"}
+        streams:
+          - name: orders
+            requests: [{name: raw_orders, operation: {path: /v1/orders}}]
+            transform: {mode: page, steps: [{name: clean, select: "SELECT record->>'id' AS order_id FROM raw_orders"}]}
+            export: {orders: {step: clean, primary_key: [order_id, region]}}
+    """)
+    described = describe_stream(read_source_text(text), "ORDERS")
+    assert (described["stream_name"], described["transform"]["steps"][0]["reads"]) == (
+        "orders", [{"name": "raw_orders", "type": "request"}])
+    assert described["exports"][0]["primary_key_missing"] == ["region"]
+    assert describe_stream(read_source_text(text), "refunds")["available_streams"] == ["orders"]
+    with pytest.raises(SourceFilesError, match="a stream is read with its source"):
+        read_source_text("kind: stream\nrequests: []\n")
+

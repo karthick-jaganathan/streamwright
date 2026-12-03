@@ -33,21 +33,24 @@ import json
 from streamwright.core.config import grammar as source_grammar
 from streamwright.core.config.inputs import InputError, parse_duration, resolve_inputs
 from streamwright.core.config.loader import load_source
+from streamwright.core.config.timezones import timezone_info
 from streamwright.core.engine.runner import SourceRunner
 from streamwright.core.engine.sql import plan_source
 from streamwright.core.engine.values import partition_key
+from streamwright.core.jobs import naming
 from streamwright.core.jobs.grammar import (
     CONNECTION_HTTP_KEYS,
     CONNECTION_POLICY_KEYS,
     operation_kind,
     public_connection_key,
 )
+from streamwright.core.jobs.policy import shared_rate_limit
 from streamwright.core.runtime import components
 from streamwright.core.runtime.contract_validation import check_connection
 from streamwright.core.runtime.source_connectors import select_transport
 from streamwright.core.runtime.text import suggest
 
-__all__ = ["HTTP_DEFAULT_KEYS", "PARTITION_KEYS", "call_problems", "call_records", "connection_problems",
+__all__ = ["HTTP_DEFAULT_KEYS", "PARTITION_KEYS", "batch_time", "call_problems", "call_records", "connection_problems",
            "ephemeral_source", "partition_dependencies", "partition_problems", "partition_scopes", "record_value",
            "source_carry_key", "source_inputs", "source_records", "source_step"]
 
@@ -107,10 +110,14 @@ def ephemeral_source(step, connection, scope=None):
     for key in ("retry", "rate_limit", "timeout", "on_error"):
         if key in step:
             stream[key] = step[key]
+    if "rate_limit" in stream:
+        stream["rate_limit"] = shared_rate_limit(stream["rate_limit"], step.get("connection"))
     if scope:
         stream["partitions"] = [{"name": name, "values": [value]} for name, value in scope.items()]
     http = {k: connection[k] for k in HTTP_DEFAULT_KEYS if k in connection}
     auth = {k: v for k, v in connection.items() if k not in http}
+    if "rate_limit" in http:                       # the connection's default: every step and output of it shares it
+        http["rate_limit"] = shared_rate_limit(http["rate_limit"], step.get("connection"))
     return source_grammar.to_internal({"kind": "source", "name": "step_%s" % step["name"], "auth": auth, "http": http,
                                        "streams": [stream]})
 
@@ -135,16 +142,31 @@ def source_carry_key(step, scope):
     return "bookmarks:%s:%s" % (step["name"], partition_key(scope)) if scope else "bookmarks:%s" % step["name"]
 
 
-def source_records(step, source, plan, scopes, *, carry, secrets, allowed_connectors=None, error=ValueError):
+def batch_time(batch):
+    """
+    SourceRunner's times for a step of a job's `batch` (a BatchContext; None: the runner's own, now): the pinned batch
+    time (dates in file read paths), the job's time zone and today there (relative dates, bookmarks' `today`).
+    """
+    if batch is None:
+        return {}
+    when = naming.as_datetime(batch.batch_ts, "batch_ts")
+    return {"run_ts": when, "timezone": batch.timezone, "today": when.astimezone(timezone_info(batch.timezone)).date()}
+
+
+def source_records(step, source, plan, scopes, *, carry, secrets, allowed_connectors=None, error=ValueError,
+                   batch=None):
     """
     The records of a `source:` step (every engine): its stream run once per partition scope (the step's `config`
-    plus the scope's values), each scope's bookmarks kept in `carry`; a partial load raises `error`.
+    plus the scope's values), each scope's bookmarks kept in `carry`; a partial load raises `error`. `batch`: the
+    job's BatchContext (batch_time).
     """
     stream = step.get("stream")
+    times = batch_time(batch)
     for scope in scopes:
         key = source_carry_key(step, scope)
-        config, secret_values = source_inputs(source, dict(step.get("config") or {}, **scope), secrets)
-        runner = SourceRunner(source, config, secret_values, allowed_connectors=allowed_connectors, plan=plan)
+        config, secret_values = source_inputs(source, dict(step.get("config") or {}, **scope), secrets,
+                                              today=times.get("today"))
+        runner = SourceRunner(source, config, secret_values, allowed_connectors=allowed_connectors, plan=plan, **times)
         collected = runner.collect(stream, state=carry.get(key))
         for _, record in collected:
             yield record
@@ -153,13 +175,13 @@ def source_records(step, source, plan, scopes, *, carry, secrets, allowed_connec
         carry[key] = collected.state
 
 
-def source_inputs(source, provided, secrets):
-    """A source folder's resolved (config, secrets) for a `source:` step."""
+def source_inputs(source, provided, secrets, today=None):
+    """A source folder's resolved (config, secrets) for a `source:` step; relative dates count from `today`."""
     spec = source.get("spec") or {}
     declared = spec.get("secrets") or {}
-    config = resolve_inputs(spec.get("config") or {}, provided, "config")
+    config = resolve_inputs(spec.get("config") or {}, provided, "config", today=today)
     secret_values = resolve_inputs(declared, {n: secrets[n] for n in declared if n in secrets}, "secrets",
-                                   hide_values=True)
+                                   today=today, hide_values=True)
     return config, secret_values
 
 
@@ -169,15 +191,15 @@ def record_value(row):
     return json.loads(value) if isinstance(value, str) else value
 
 
-def call_records(step, connection, config, secrets, *, allowed_connectors=None, state=None, scope=None):
+def call_records(step, connection, config, secrets, *, allowed_connectors=None, state=None, scope=None, batch=None):
     """
     Run a connector call step on the driver for one partition `scope` (`{name: value}`, see partition_scopes) and
     return `(records, collected)`: `records` is a lazy iterator of the connector's records (as returned), `collected`
     is the `CollectedStream` whose `.state`/`.partial` are final once `records` is exhausted. The caller loads
-    `records` into its engine in bounded batches.
+    `records` into its engine in bounded batches. `batch`: the job's BatchContext (batch_time).
     """
     runner = SourceRunner(ephemeral_source(step, connection, scope), config, secrets,
-                          allowed_connectors=allowed_connectors)
+                          allowed_connectors=allowed_connectors, **batch_time(batch))
     collected = runner.collect(step["name"], state=state)
 
     def records():
@@ -199,14 +221,15 @@ def connection_problems(connection):
     What the call step connector of `connection` (internal shape, streamwright.core.jobs.grammar) would reject or
     ignore, as [(code, message, is_warning)]: its keys as the connector declares them; for a REST connector (whose HTTP
     engine reads only its declared keys and its `http`/`policy` defaults) any other key; for an SDK connector, any
-    `http`/`policy` default.
+    `http`/`policy` default but `policy.rate_limit` (the default of its call steps and apply outputs).
     """
     definition = _definition(connection.get("provider"))
     if definition is None:
         return []
     declared = {k: v for k, v in connection.items() if k != "provider" and k not in HTTP_DEFAULT_KEYS}
-    defaults = sorted(public_connection_key(key) for key in connection if key in HTTP_DEFAULT_KEYS)
     is_http = select_transport(definition) == "http"
+    defaults = sorted(public_connection_key(key) for key in connection
+                      if key in HTTP_DEFAULT_KEYS and (is_http or key != "rate_limit"))
     # a REST connection without `type` calls the API unauthenticated, as the HTTP engine does
     issues = [] if is_http and "type" not in declared else check_connection(definition, declared)
     found = [("bad-connection", "%s: %s" % (issue.path, issue.message) if issue.path else issue.message,

@@ -44,8 +44,7 @@ transform:
                record->>'$.campaign_criterion.location.geo_target_constant' AS geo_target_constant,
                coalesce((record->>'$.campaign_criterion.negative')::BOOLEAN, false) AS negative,
                (record->>'$.campaign_criterion.bid_modifier')::DOUBLE       AS bid_modifier,
-               CASE record->>'$.campaign_criterion.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS status
+               status_name(record->>'$.campaign_criterion.status')          AS status
         FROM raw_location_targets
 export:
   location_targets:

@@ -14,22 +14,32 @@ policy skipped too), 1 invalid job, failed run or lock held, 2 usage or input er
 
 - `validate JOB [--config F] [--set NAME=VALUE] [--strict] [--graph] [--input FILE|-]`, `plan JOB`: no secrets, no
   state; `--input` also checks a payload against `spec.input`.
-- `run JOB [--secrets F] [--set NAME=VALUE] [--input FILE|-] [--summary [FILE]] [--job-key KEY] [--state-lock-policy
+- `run JOB [--secrets F] [--set NAME=VALUE] [--input FILE|-] [--summary [FILE]] [--response FILE|-] [--job-key KEY]
+  [--state-lock-policy
   fail|wait|prune] [--state-lock-timeout 5m] [--once|--drain|--available-now|--follow [--interval 10s]]
   [--max-messages N] [--failed-job-policy abandon|retry|block] [--max-job-attempts N] [--apply-state-migrations]
   [--dry-run]`: unfinished batches of the run's scope resume first (a failed one is abandoned, retried or stops the
   run: see Delivery);
-  `--summary` reports `status` `ok`, `skipped` or `failed`; `--job-key` overrides `runtime.state.job_key`. `--set`
+  `--summary` reports `status` `ok`, `skipped` or `failed` (and the response outputs, `responses`: their rows and
+  whether each is `complete`, `truncated`, and why not); `--response` writes only the rows, as JSON lines
+  (`{"output": NAME, "row": {...}}`; see Response outputs); `--job-key` overrides `runtime.state.job_key`. `--set`
   takes lists as `a,b,c`. The batch modes and `--max-messages` are for jobs that consume a broker (see Brokers). A
   run only checks the state tables: create them once with `streamwright state migrate --url URL`, or let the run do
   it with `--apply-state-migrations` (see State, scopes and locks: Migrations).
 - `streamwright state ACTION --url URL` (or `$STREAMWRIGHT_STATE_URL`) looks after the batches of every job, from
   its state database alone - no job manifest, no config (see State, scopes and locks: Operating): `list [--job NAME]
   [--scope TEXT] [--status S] [--request-id ID] [--limit N] [--json]`, `show (JOB_ID | --request-id ID)` (with its
-  outbox: events and apply rows, their outcomes; `--request-id`: the run's `req=sw_...` of its log lines), `retry |
+  outbox: events and apply rows, their outcomes; `--request-id`: the batches the run (`req=sw_...` of its log lines)
+  made or resumed - a resumed batch notes `resumed_by` in its metadata), `retry |
   abandon JOB_ID`, `resend | skip JOB_ID [--output NAME]` (apply rows with an unknown outcome: see Apply outputs),
-  `leases --job NAME`, `purge --job NAME [--older-than 30d] [--scope TEXT]`, `migrations`, `migrate [--dry-run]`,
-  `check`.
+  `forget-key --job NAME [--scope TEXT] KEY` (a job key's finished batches stop holding it: see Delivery),
+  `ack (JOB_ID | RUN_ID | --job NAME) [--note TEXT]` (the console lists the problem under Acknowledged instead of
+  Needs attention; nothing else changes; a retry, resend or skip drops it), `unack`, `acks [--job NAME]`,
+  `leases --job NAME`, `runs [--job NAME] [--status S] [--since 7d]` (the run history, sw_runs: every run's outcome,
+  also a run or pass that failed before it had a batch - a lookup that cannot reach its database, a job that is not
+  valid, once its state database exists), `runs --run-id ID`
+  (one run as JSON with what failed in it: each pass or outer item, its batches, its error), `purge --job NAME
+  [--older-than 30d] [--scope TEXT]` (also old runs), `migrations`, `migrate [--dry-run]`, `check`.
 - Options belong to their command: a source's `--stream` or `--output` given to a job is a usage error (exit 2).
 - The live help of every command and option: `streamwright <command> --help` (MCP: `get_cli_reference`, e.g.
   `duckdb run`, `state`, `state list`).
@@ -48,11 +58,18 @@ policy skipped too), 1 invalid job, failed run or lock held, 2 usage or input er
   call step uses needs the connector itself. Credentials go into per-connection, per-root scoped DuckDB secrets.
 - `steps` (one namespace with outputs; order comes from the SQL the parser reads and `{{ step.column }}`
   references):
-  - `sql`: DuckDB SQL over earlier steps (`materialize: view | table`). Tables in a `duckdb` connection are
-    qualified (`wh.main.orders`) or read with a `read: table` step.
+  - `sql`: DuckDB SQL over earlier steps (`materialize: view | table`). Tables of a database connection
+    (`duckdb`, `postgres`, `mysql`) are qualified (`wh.main.orders`, `app_db.public.processed_feeds`; the
+    connection is then attached read-only) or read with a `read: table` step; `postgres_query('app_db', '...')` runs
+    in PostgreSQL. One query can join them with steps or files (`read_blob(...) ANTI JOIN app_db.public.t`). In
+    any `sql` (steps, outputs), `{{ batch.id }}` and `{{ batch.ts }}` are quoted literals; `{{ config.* }}` is text.
   - `read`: a connection and `read:` (files: `parquet | csv | json | auto` with `path`, `options`, `schema_mode`,
     `row_index`, `columns`, `column_groups`, `path_pattern`, `vocabulary`, `on_unmapped_column`; databases:
-    `table` or `query`). `path` may be `{{ step.column }}`. Planned reads pin their file list in the batch.
+    `table` or `query`). `path` may be `{{ step.column }}`. Planned reads pin their file list in the batch. Dates in a
+    path list only recent folders: `{today:%Y%m%d}`, `{day:%Y%m%d}` with `days: {last: N}`, `{hour:%H}` with
+    `hours: {last: N}`, `{folder}` with `folders: {newest: N, match: REGEX}` (in `timezone`, else runtime.timezone);
+    a window's path that matches nothing is empty. `on_missing: skip | error` (unset: a plain read fails on a path
+    that matches nothing, a planned one skips it).
   - call: a connection and an `operation:` its connector runs (a call `{service, method, arguments}`, or an HTTP
     request `{path, ...}`) or an `async_job:` (a report job), optional `partitions: [{from, field, name}]` (crossed) and `sql` over the table `records` (column `record`); see Call
     steps.
@@ -71,7 +88,8 @@ policy skipped too), 1 invalid job, failed run or lock held, 2 usage or input er
       log: {message: "conversion action {name} already exists ({resource_name}): not created", max_rows: 50}
     ```
 - `outputs`: `connection`, `step` or `sql`, and a required `mode` (publish outputs take none: see Brokers; apply
-  outputs neither: see Apply outputs). What else is allowed depends on the writer:
+  outputs neither: see Apply outputs; nor response outputs, whose rows return to the caller: see Response outputs).
+  What else is allowed depends on the writer:
   tables (`append | overwrite | merge`, `table`, `primary_key`), files (`overwrite | error`, `path`, `format`:
   `csv | tsv | json | jsonl | parquet`; `path` is the file, or with a `file_name` template the folder: `file_name`
   (and `layout`, its folders, e.g. `{today:%Y/%m}`) names one file, or with `split_by` one file per split (see File
@@ -80,7 +98,15 @@ policy skipped too), 1 invalid job, failed run or lock held, 2 usage or input er
   (`append | overwrite | merge` with `replace_where` or `whole_table`, `condition`, `when_*`, `target_predicate`,
   `schema_evolution`). Modes are the same words on every engine. A key the writer does not read is an error;
   modes that are not safe to replay (table `append`, files `error`) are warnings.
-- `runtime`: `threads`, `memory_limit`, `temp_directory`, `timeout_seconds` (per batch), `limits`
+- `macros`: `.sql` files of `CREATE MACRO name(parameters) AS expression` statements, relative to the job's folder
+  (`macros: [../shared/ad_codes.sql]`), made in the run's DuckDB before the steps, so any SQL of the job calls them by
+  name (not SQL another database runs, such as `postgres_query`). Only scalar macros: a body uses its parameters,
+  built-in functions and the macros made before it, reads no table; a name is used once and is not a DuckDB
+  function's. `validate` checks the files (file and line); the run log names each file with its sha256. A `source` +
+  `stream` step uses its source's own `macros`. Example: `examples/files/jobs/campaigns/standardize.yaml`.
+- `runtime`: `timezone` (UTC by default: config `today`/`-1d`, path and file-name dates, SQL `current_date`; an
+  IANA name or `"{{ config.NAME }}"` of a string input, e.g. bound to a fan_out item's column),
+  `threads`, `memory_limit`, `temp_directory`, `timeout_seconds` (per batch), `limits`
   (`reference_values`, `read_groups`, `events`, `apply_rows`) and `state`: `{connection: NAME, schema: streamwright}` (a
   `duckdb`, `postgres` or `mysql` connection) or `{sqlite: PATH}`, plus `ttl_seconds`, `job_key` (a batch with that
   key runs once per scope), `failed_job_policy` and `max_job_attempts` (see Delivery), `apply_migrations` (below),
@@ -99,7 +125,8 @@ and scopes, locks and `--state-lock-*` do not apply.
 tables do not exist yet) it fails (exit 1, `the state tables need migrations: ...`), so the schema changes only when
 you apply it: `streamwright state migrate --url URL` as a deployment step, and `streamwright state check --url URL`
 (exit 1 while one is pending) as its gate. For development, `run --apply-state-migrations` or
-`runtime.state.apply_migrations: true` (e.g. in a local overlay) let the run create or upgrade them itself. An
+`runtime.state.apply_migrations: true` (e.g. in a local overlay) let the run create or upgrade them itself. Tables
+added to the first migration after a store applied it (`sw_cache`) count as pending: `state migrate` creates them. An
 in-memory state (no `runtime.state`, or `sqlite: ":memory:"`) is always created.
 
 **Which to use**
@@ -109,6 +136,9 @@ in-memory state (no `runtime.state`, or `sqlite: ":memory:"`) is always created.
   runs never process the same item at once.
 - One resource every run of the job needs, whatever its scope (a shared report): `lock: {token: report}` (policy
   `fail` or `wait`). Lease tokens belong to the job name: locks never span two jobs.
+- fan_out with the scope on the innermost item (a feed) but one run per outer item (an account): `lease:
+  "acct:{{ config.account }}"` (only inputs the scope uses; not with `lock.each`). The account's passes share its lease
+  (taken by the first, released by the last): one lease row per account, not per feed.
 
 ```yaml
 spec:
@@ -128,8 +158,9 @@ runtime:
 ```
 
 **What a run does**
-- Its lease holds the scope's token (`scope:<scope>`), `lock.token` if any, and one token per `lock.each` item; it
-  is renewed while the run lasts and fences every output write. One run per scope is active.
+- Its lease holds the scope's token (`scope:<scope>`; with `lease`, `scope:<lease>` instead), `lock.token` if any,
+  and one token per `lock.each` item; it is renewed while the run lasts and fences every output write. One run per
+  scope (or lease) is active. A batch keeps its lease's tokens, so `state retry|abandon` take them too.
 - Everything it reads back is its scope's: unfinished batches (resumed first), a failed batch (abandoned, retried or
   stopping the scope, not other scopes: see Delivery), `job_key`, carried bookmarks, batch sequences and the outbox.
 - When a token is held: `fail` stops (exit 1, `... lease is held: account:111 (held by HOST:PID:ID until TIME)`);
@@ -192,6 +223,17 @@ batches, as JSON. A `source` + `stream` step loads its records the same way.
 - **Extract scalars with `->>`.** `record->>'$.campaign.id'` returns VARCHAR; cast it for other types
   (`(record->>'$.metrics.clicks')::BIGINT`). Dot notation (`record.campaign.id`) and `->` keep the value as JSON,
   so a CSV or TSV output writes it as a quoted JSON string (`"""1234567890"""`), while Parquet hides the issue.
+- **`cache: {scope, ttl, stale, key}`** keeps the records a call fetched (before `sql`) and replays them for the same
+  call: `scope: session` (default) for this run's passes, batches and threads (one thread fetches, the others wait);
+  `scope: store` (`ttl` required) in the state store's sw_cache tables, for later runs and other hosts too (one run
+  claims the refresh; others wait, or replay the expired answer within `stale`, as when the refresh fails before its
+  first record). The key: job, step, the connection's rendered settings and credentials (hashed), `key` or the call
+  (rendered with config, `today` and the partition, so different accounts never share an answer), and the partition
+  values; the label `state cache list` shows is the rendered `key`, else the call's operation or path. Reads only
+  (no write operation, PUT/PATCH/DELETE request or async_job). `streamwright state cache list | clear --job NAME
+  [--step NAME]`; `state purge` drops expired answers. Logs (`streamwright.cache`): one line per call with its event
+  (cache_hit, cache_miss, cache_stored, cache_stale, cache_fallback, cache_wait, cache_superseded) and `cache_key`
+  (12 characters, the KEY column of `state cache list`), `cache_scope`, `records`, `age_s`.
 
 ```yaml
 - name: ad_groups
@@ -281,15 +323,16 @@ and both templates may use `{col_a}` and `{col_b}`; without `split_by` they name
 
 | Placeholder | Renders |
 |---|---|
-| `{today}`, `{today:%Y-%m-%d}` | the batch's UTC date (default format `%Y%m%d`) |
-| `{now}`, `{batch_ts}`, `{now:%Y%m%d%H%M%S}` | the batch's UTC time (default format `%Y%m%dT%H%M%SZ`) |
-| `{today-1d:%Y%m%d}`, `{now+2h:%H}` | a time with offsets: `+`/`-` N then `s m h d w`, combinable (`-1d+6h`) |
+| `{today}`, `{today:%Y-%m-%d}` | the batch's date in `runtime.timezone`, UTC by default (default format `%Y%m%d`) |
+| `{now}`, `{batch_ts}`, `{now:%Y%m%d%H%M%S}` | the batch's time in `runtime.timezone` (default format `%Y%m%dT%H%M%SZ`) |
+| `{today-1d:%Y%m%d}`, `{now+2h:%H}` | a time with offsets: `+`/`-` N then `s m h d w`, combinable (`-1d+6h`); days move on the calendar, hours in elapsed time (across a daylight-saving change) |
 | `{batch_id}` | the batch's job id (no offset or format) |
+| `{run_id}` | the run that made the batch: `streamwright serve`'s run id, else the run's request id; one file per request (no offset or format) |
 | `{seq}` | the split's 5-digit number, `00001`, splits ordered by their values (no offset or format) |
 | `{col}`, `{col:%Y%m}` | a `split_by` column's value, reduced to `[A-Za-z0-9._-]`; with a format (or offset), a date, timestamp or ISO text column |
 
-- Formats are strftime directives, rendered in UTC and English: `Y y m d e H M S I j u w U G V a A b B p Z z s F %`;
-  `%-d` drops zero padding. `%T` is not supported (colons are unsafe in names): use `%H%M%S`.
+- Formats are strftime directives, rendered in the job's time zone and English:
+  `Y y m d e H M S I j u w U G V a A b B p Z z s F %`; `%-d` drops zero padding. `%T` is not supported (colons are unsafe in names): use `%H%M%S`.
 - `today`, `now` and `batch_ts` are the batch's time, pinned when the batch starts, so a replay renders the same
   names and overwrites the same files.
 - `file_name` may not contain `/`; `layout` may (`{today:%Y/%m}`, `client={client_id}`). Literal text may use letters,
@@ -376,7 +419,11 @@ outputs:
       arguments: {customer_id: "{{ config.customer_id }}"}
     apply:
       chunk_size: 2000                          # rows per call; default and maximum: the operation's max_chunk
-      on_row_error: fail                        # fail (default): a rejected row makes the run exit 1 | continue
+      on_row_error: fail                        # a rejection no error rule matches: fail (default, exit 1) | continue
+      # error_threshold: 5%                     # rows let through (continue) above this (10, or a share of the
+                                                # rows not ignored): the batch fails
+      # error_rules:                            # known rejections, first match wins (then: ignore | continue | fail)
+      #   - {tag: click_too_old, match: {code: [EXPIRED_EVENT, TOO_RECENT_EVENT]}, then: ignore}
       nulls: error                              # error (default) | skip_field | clear
       on_unknown: hold                          # hold (default) | reconcile
       allow_remove: false                       # rows may use the operation's destructive actions (e.g. op: remove)
@@ -389,6 +436,7 @@ outputs:
         FROM upload_conversions WHERE outcome.status = 'failed'
       message: "gclid {gclid} rejected: {code}: {error}"
       level: warning                            # debug | info (default) | warning; max_rows: 20 (1..1000)
+                                                # or a list of these: each its own SELECT, in turn
 ```
 
 - **Rows.** Each column is a field of the vendor's object (its guide says which, e.g. `campaign.name`,
@@ -407,9 +455,16 @@ outputs:
   `streamwright state skip --url URL JOB_ID` (mark them failed, `UNKNOWN_OUTCOME`); `reconcile` asks the connector what exists, where it can. A non-idempotent
   operation's call is sent once (`policy.retry` does not apply to it): a call that timed out may have been applied,
   so it is never resent within the run.
-- **Failed rows.** Under `on_row_error: fail`, a rejected row fails its batch (exit 1); the next run deals with it
-  as `runtime.state.failed_job_policy` says. `abandon` (default) sends nothing again. `retry` sends again only the
-  batch's `failed` rows of its `on_row_error: fail` outputs (never an applied row; in-flight rows keep the rules
+- **Error rules.** `error_rules` tag the rejections you know: `match` on `code`, `message_pattern` (a regex or a
+  list) or the connector's error fields (its guide lists them, e.g. Meta `subcode`); `then: ignore` (recorded, never
+  fails the batch, not counted), `continue` (counted by `error_threshold`) or `fail` (fails the batch at once, the rows
+  not sent stay pending). A row no rule matches is tagged `unclassified` and follows `on_row_error`; a connector's own
+  rules come after a job's. The vendor's code and message stay as they came; `log:` sees `outcome.tag|then|error`
+  (`WHERE outcome.then <> 'ignore'` leaves the known errors out).
+- **Failed rows.** Under `on_row_error: fail`, a rejected row fails its batch (exit 1); so do rows let through above
+  `error_threshold`, and a rule's `then: fail`. The next run deals with it as `runtime.state.failed_job_policy` says.
+  `abandon` (default) sends nothing again. `retry` sends again only the batch's `failed` rows of those outputs (not
+  the ones a rule ignored) and the rows not sent yet (never an applied row; in-flight rows keep the rules
   above; rows skipped as `UNKNOWN_OUTCOME` stay failed); a row keeps its attempts and last error until then.
   Rejected again, the batch fails again, retried while `max_job_attempts` allows. `block` waits for
   `streamwright state retry` (which sends every failed row of the batch again, skipped rows excepted) or
@@ -423,6 +478,14 @@ outputs:
   JSON of what the vendor returned, `row` from 1). `{outcome.status}`, `{outcome.result.resource_name}` reach into
   it; `{{ batch.id }}` is the batch. It runs in an in-memory DuckDB with only the results (no files, no network); a
   `log:` that cannot run is a warning, never a failure; under serve it logs only the number of rows.
+- **Recording what was sent.** A write output (table or file) whose `sql` reads an apply output's results is written
+  once the batch's rows were sent, before the batch completes: e.g. `mode: merge` into a bookkeeping table, `SELECT
+  '{{ config.feed_path }}' AS path, {{ batch.id }} AS batch_id, count(*) FILTER (WHERE outcome.status = 'applied')
+  AS applied FROM upload_conversions`. Its results hold every row of the batch with its last outcome (an earlier
+  run's too); with no row sent an aggregate still writes one row (the output's columns are pinned with the batch).
+  It may read only apply outputs' results (no step, `input` or `_commits`: a retry or later run sends without
+  building them). Its failure fails the batch (failed_job_policy decides); a retry then sends nothing again.
+  `validate` warns when `runtime.state.job_key` meets `failed_job_policy: abandon`.
 - **REST API connectors** (those that declare `http.send`: restapi and the HTTP ads connectors) take a request
   instead of a call: `operation: {path, method, params, headers, json, records}` with the connection's base URL,
   headers and auth. `method` is POST (default), PUT, PATCH or DELETE; PUT and DELETE are idempotent (retried per
@@ -439,6 +502,55 @@ outputs:
   before); a log line per batch says `applied: ... rows=N, failed=M`. `streamwright state list`
   shows a batch's rows by status in `OUTBOX` (`3 applied, 2 failed`); `WRITTEN` counts only table and file
   rows.
+
+## Response outputs
+A response output returns its rows to the caller instead of writing them: in the run's result (`responses`), in
+`--summary`, as JSON lines with `--response FILE` (or `-`), and over HTTP in `GET /v1/runs/ID`. Its connection is the
+built-in `provider: response` (no keys); `outputs` stays required, so a read job's outputs are response outputs.
+
+```yaml
+connections:
+  caller: {provider: response}
+outputs:
+  - name: campaigns
+    connection: caller
+    step: matching_campaigns                 # or sql: SELECT ...
+    description: what the rows are (listed by serve's /v1/jobs and OpenAPI)
+    max_rows: 500                            # default 1000: the most rows returned; more are counted, not kept
+```
+
+- The result: `{"rows": [...], "total": N, "complete": true|false, "truncated": true|false}` per response output.
+  Past `max_rows` the rows are cut (`truncated`), never a failure. Values are JSON (dates and decimals as text; NaN
+  and infinities, e.g. `x / 0`, as null), secrets masked. A run of several batches (or `runtime.fan_out` passes)
+  returns each one's rows in turn; under serve, only those of the batches the request made (a resumed batch of
+  another request is finished, never shown).
+- No `mode`, `table`, `path`, `format`: nothing is written. Its receipt holds the count only, never rows; a resumed
+  batch computes it again. A response is for what a caller reads at once (up to thousands of rows): for more, write a
+  file output (one per request with `{run_id}`) and let serve offer it (`downloads`, see Serving over HTTP).
+- **After an apply output's delivery.** A response whose `sql` reads an apply output runs once that batch's rows
+  were sent, in the run's session: it reads the output's results table (the rows sent, and `outcome`: `status`,
+  `error_code`, `error_message`, `result` JSON, `row`; as `log:` does; empty when nothing was sent) with the steps and
+  `input`, so it can say what happened to each of the caller's rows, sent or not:
+
+```yaml
+  - name: campaigns
+    connection: caller
+    sql: |
+      SELECT i.name,
+             CASE WHEN s.name IS NOT NULL THEN 'skipped' ELSE coalesce(c.outcome.status, 'not_sent') END AS status,
+             coalesce(c.outcome.result->>'$.resource_name', 'customers/{{ config.customer_id }}/campaigns/' || s.id)
+               AS resource_name,
+             c.outcome.error_code AS error_code, c.outcome.error_message AS error_message
+      FROM input AS i
+      LEFT JOIN create_campaigns  AS c ON c."campaign.name" = i.name      -- the apply output's results
+      LEFT JOIN skipped_campaigns AS s ON s.name = i.name                 -- a step
+```
+
+- It answers even when rejected rows fail the run (`on_row_error: fail`). `complete: false` with a `reason` when
+  rows are missing: `delivery-incomplete` (a call was cut short: the outcomes so far), `not-delivered` (the batch's
+  rows were not sent in this run), `steps-not-built` (a later run delivered the batch, held rows resent or after a
+  crash: its steps are gone, so only a response over the results alone answers), `failed` (its SQL could not run;
+  logged).
 
 ## Input payloads
 A job may take its rows from the caller instead of reading them: `spec.input` declares them, `--input FILE` (or `-`
@@ -472,51 +584,24 @@ steps:
   given payload's work run once.
 
 ## Serving over HTTP
-`streamwright serve SERVE_YAML` is the job CLI as a REST API: `POST /v1/jobs/JOB/runs` with `{"set": {...},
-"input": [...]}` is `duckdb run --set ... --input ...`; `streamwright worker SERVE_YAML --processes N` runs what it
-queues, N at once (sw_requests in the state store, created at start; `pip install "streamwright[serve]"`).
-`streamwright queue purge SERVE_YAML --older-than 30d` deletes ended runs (cron); `queue migrate` upgrades the tables.
-`sudo streamwright systemd install` writes the systemd units of serve, worker and a daily purge (`/etc/systemd/system`).
+`streamwright serve SERVE_YAML` is the job CLI as a REST API, and `streamwright worker SERVE_YAML` runs what it queues
+(`pip install "streamwright[serve]"`). serve.yaml lists the jobs it serves, who may call each and what a request may
+set; serve refuses at start a settable input that could change a query, a path or a connection. Its own guide has
+serve.yaml in full, run results and downloads, included files, workers and endpoints (`streamwright.core.serve`'s
+guide.md; through MCP: `get_engine_guide(kind="serve")`).
 
-```yaml
-# serve.yaml: nothing is reachable unless it is listed
-bind: 127.0.0.1:8080                        # a non-loopback address needs `auth`
-state: {url: "postgresql://sw:{{ secrets.state_password }}@pg/streamwright"}   # optional on loopback: queue.db
-# or state: {connection: {provider: postgres, host: pg, database: streamwright, user: sw,
-#                         password: "{{ secrets.state_password }}"}, schema: sw}
-metrics: {enabled: true}                    # Prometheus text at /metrics (an authenticated caller's jobs)
-auth:
-  api_keys: [{id: crm_prod, sha256_env: SW_KEY_CRM_SHA256, claims: {tenant: t1}}]   # digests only
-  jwt: {issuer: https://idp.example.com, audience: streamwright, jwks_url: https://idp.example.com/jwks}
-jobs:
-  client_feed_upload:
-    manifest: jobs/client_feed_upload.yaml
-    principals: [crm_prod]                  # API key ids or JWT subjects
-    set: {tenant_id: {from_claim: tenant}}  # bound (or {value: ...}); every other spec.config input is settable
-    payload: {max_bytes: 5MB}
-    server_options: {fan_out_concurrency: 4}   # the operator's run flags; never a request's
-    limits: {concurrency: 4, rate: {requests: 10, per: 1m}, timeout: 2h, wait_seconds: 30}
-    on_busy: reject                         # a run of the same scope is active: 409, or queue
-```
-
-- **Never settable by a request:** inputs bound in serve.yaml, inputs with a `lookup:` (a value would skip the
-  lookup), secrets. A request body has only `set`, `input` and `options.async`; anything else is `422`.
-- **Refused at start:** a settable text input used in SQL (`sql`, a read `query`, `arguments.query`, a lookup
-  `query`) needs an `enum` or `pattern` of letters, digits and `_ - . : @ +`; one used in a connection, `path`,
-  `file_name`, `layout`, `table`, `arguments.path`/`destination` or a lookup `command`/`secret_id`, letters, digits
-  and `_ - : @ + = ,` (no `/ . * ? [ { %`). Numbers, booleans and dates are always safe.
-- **Idempotency-Key** (required for jobs with apply outputs) is per caller and job, bound to the body (another body:
-  `422`), and is the run's job key: a run a worker takes over resumes its batches.
-- A worker claims one run per scope at once, renews its claim, runs it in a child process (killed past
-  `limits.timeout`); a dead worker's runs are taken over after its claim (a minute) ends. Callers see an error code;
-  the cause is in the worker's log and the run's row. Endpoints: `GET /v1/jobs`, `POST /v1/jobs/JOB/runs|validate`,
-  `GET /v1/jobs/JOB/plan|status`, `GET /v1/runs/ID`, `/healthz`, `/readyz`, `/openapi.json`, `/metrics`. Several
-  hosts behind a load balancer share one `state` database; `limits.rate` and `concurrency` hold across them.
+## The console
+`streamwright console CONSOLE_YAML` (`pip install streamwright-console`) serves a page and API over the state databases
+of many clients: each job and scope's health, its batches and what needs a person, who may acknowledge it. Its own
+guide has console.yaml in full, its users, clients, stores and credentials, and its routes (`streamwright.console`'s
+guide.md; through MCP: `get_engine_guide(kind="console")`).
 
 ## Lookups and accounts
 Inputs can be fetched at run time instead of given up front: `spec.lookups` declares where values come from, and an
 input binds one with `lookup: {from: NAME, field: PATH}` (in `spec.config` or `spec.secrets`). An explicit value
-(`--set`, `--config`, `--secrets`, `STREAMWRIGHT_SECRET_*`) wins, and a lookup nothing needs never runs.
+(`--set`, `--config`, `--secrets`, `STREAMWRIGHT_SECRET_*`) wins, and a lookup nothing needs never runs. For an input
+bound to a fan-out item, a value picks the items whose column has it (`--set account_id=a1,a3`); one value for a
+secret bound to an item, or an input bound to a lookup that runs per item, is refused.
 `runtime.fan_out` runs the whole job once per item (an account): one manifest serves one account, several, or every
 account of a tenant.
 
@@ -532,7 +617,7 @@ spec:
     refresh_token: {type: string, lookup: {from: account, field: refresh_token}}             # per account
   lookups:
     accounts:
-      type: database                       # database | command | function | aws_secretsmanager
+      type: database                       # database | command | function | aws_secretsmanager | files | sql
       connection: creds_db                 # a postgres, mysql, duckdb or sqlite connection of the job
       query: |
         SELECT account_id, manager_id, refresh_token_enc FROM accounts
@@ -555,20 +640,60 @@ runtime:
 ```
 - Run it with `--set account_ids=a1` (one), `--set account_ids=a1,a2` (several) or `--set tenant_id=t1`
   (the tenant's accounts). Command and function lookups and transforms need `--allow-lookup-exec`
-  (exit 2 without it). `--fan-out-concurrency N` and `--fan-out-on-failure continue|stop` override the manifest.
+  (exit 2 without it). `--fan-out-concurrency N` overrides the outermost level's concurrency, `--fan-out-on-failure
+  continue|stop` every level's.
+- `fan_out.concurrency_per: {COLUMN: N}` runs at most N items of a level at once per value of the item's column (e.g.
+  `{login_customer_id: 1}`: one account per manager at a time); a NULL value is not limited. Not with a list input.
+- Nested fan_out (up to 3 levels): a level's `fan_out` runs, per item, the items of its own `over` - a lookup that
+  reads the outer item (`{{ account.* }}`, `tables: [account]`, `for_each`), listed once per it. Feeds per account,
+  two accounts at a time, five feeds of each at once:
+  ```yaml
+  fan_out:
+    over: accounts                    # rows: many
+    as: account
+    key: user_acctid
+    concurrency: 2                    # accounts at once
+    on_failure: continue              # a failed account (a feed of it, or its feed listing) does not stop the others
+    fan_out:
+      over: feeds                     # a sql lookup: tables [feed_files, account], the account's feeds
+      as: feed
+      key: name
+      concurrency: 5                  # feeds of an account at once
+      on_empty: skip                  # an account without feeds is skipped
+  ```
+  A pass is one innermost item (a feed), in its own scope: the scope names the innermost item (validate warns when it
+  names no input of an outer level). An account's items lookup failing fails that account alone. Each level has its
+  own concurrency, concurrency_per, on_failure and on_empty.
 - Templates in a lookup read `{{ config.* }}`, `{{ secrets.* }}`, the item's `{{ <as>.COLUMN }}`, and in transforms
   `{{ row.COLUMN }}`. In a query, `:name` parameters are bound: after IN a list expands to (?, ?, ...) and a missing
   one is (NULL); elsewhere a missing one is NULL (cast it where the database must know its type:
   `CAST(:ids AS text) IS NULL` on PostgreSQL). `field` is a dot path (`credentials.clientId`, `items[0].id`) and
-  goes through text holding JSON.
-- A lookup that reads the item runs once per pass; the others once per run. Every value bound to a secret,
+  goes through text holding JSON. A PostgreSQL connection's `sslmode` and `options` (libpq parameters:
+  `connect_timeout: "15"`) apply to its lookups. A lookup that cannot connect fails as `lookup 'NAME': cannot connect
+  to postgres connection 'C' (user@host:port/db): ...`, one ERROR line (event lookup_failed).
+- A lookup runs once per item of the deepest level it reads (its templates, tables, for_each, the lookups and the
+  lookup-bound inputs it reads), else once per run; its value (or failure) is shared by that item's passes, fetched
+  once. Every value bound to a secret,
   `secret_fields` column and transform input and output is masked (logs, errors, summaries, state). A retry looks
   the credentials up again.
 - A pass is a complete run in its own scope (`failed_job_policy`, attempts, leases per account): one account's
   failure does not stop the others (`on_failure: stop` starts no new pass). Exit 0 when every pass succeeds, else 1;
-  a WARNING line per failed pass, and `--summary` lists `passes` (item, status, job ids, outputs, error).
-- `validate` checks what a binding names, that `over` is a `rows: many` lookup or a list input, and that the scope
-  names the item. A connection only lookups use needs no engine adapter. `streamwright state` runs no lookups: it
+  an ERROR line per failed pass or outer item (a WARNING per one not run), and `--summary` lists `passes` (item,
+  status, job ids, outputs, error; an outer item's entry holds its items' in its own `passes`). The run history
+  (`state runs`, the console's Job runs) keeps what failed in each run, also before a batch.
+- `type: files` lists a files/s3/gcs/azure_blob connection's files under `path` (a read's date windows: `{day}`
+  with `days`, `{hour}`, `{folder}`; `for_each: LOOKUP` lists per row with `{{ row.* }}` in `path`; `path_pattern`
+  groups become columns; `modified_after: 30d`; `max_files` 10000 per listing, more fails; `sql` over `files`, its
+  `:name` bound from `params`; one INFO line: each path's files, the rows after `sql`). Rows:
+  path (what a read's path takes), name, folder, path_id (a short hash, for scopes), size, modified (UTC), changed,
+  created (local files), day/hour of the window, the for_each row's columns. Names a read refuses (glob characters,
+  ?, %, #, backslash, ') are left out with a warning.
+- `type: sql` runs `query` over `tables: [lookup, ...]` (each a table named after it) in an in-memory DuckDB with no
+  files or network; `params` bind `:name`; `rows: one | many`; `log: {sql, message, level, max_rows}` logs a SELECT
+  over the same tables (e.g. the feeds skipped). An empty database lookup keeps its columns, so an ANTI JOIN against
+  a bookkeeping table works on day 1.
+- `validate` checks what a binding names, that `over` is a `rows: many`, `files` or `sql` lookup or a list input,
+  and that the scope names the item. A connection only lookups use needs no engine adapter. `streamwright state` runs no lookups: it
   takes the state database's URL.
 
 ## Log context and labels
@@ -585,6 +710,15 @@ step, output or lookup at work, and the run's request id (`req=`). JSON lines ca
 Every run gets a new request id (`sw_` and 22 URL-safe characters), the same on all its lines, passes and threads,
 and kept in its batches' metadata: grep one id for one run, and `streamwright state show --url URL --request-id ID`
 shows the batches it made.
+
+A run's own log file: `--log-dir DIR` (or STREAMWRIGHT_LOG_DIR) writes the run's lines as JSON lines to
+`DIR/YYYY/MM/DD/<job>.<run_id>.<time>.log` (UTC start; `.log.gz` once it ends), besides stderr. `--log-max-size`
+(100MB) keeps its first tenth and last lines past that; `--log-retention` (30d) deletes older day folders when a run
+starts. Where it is (host, path) goes in sw_run_logs from the run's start: `state runs --run-id` shows it. Its first
+lines give the start (the host's time), the process id and the command (`Running command ...`, credential values
+masked); its last ones the exit code, `Succeeded.` or `Failed.`, the end and `Execution time was N seconds
+(DD:HH:MM:SS)`. The command's own lines of the run (its recap, its errors) carry the run's request id, so they are in
+the file too.
 
 ```yaml
 runtime:
@@ -609,8 +743,9 @@ says (`--failed-job-policy` overrides it for one run):
 - `abandon` (default): the run gives it up (status `abandoned`, its error kept; a WARNING `abandoned: job_id=...,
   reason=failed job policy abandon, error=...`) and runs new work. What the batch did not write is not written, and a
   consumed batch's pinned messages are not acknowledged by it. An abandoned batch keeps its `job_key`, so later runs
-  with that key do nothing (the WARNING says so): use `retry` for keyed jobs. Right for snapshot jobs, where the
-  next run's data replaces the lost batch's.
+  with that key do nothing (the WARNING says so): use `retry` for keyed jobs, or `streamwright state forget-key --url
+  URL --job NAME [--scope S] KEY` to let the key run again. Right for snapshot jobs, where the next run's data
+  replaces the lost batch's.
 - `retry`: the run resumes it from the status it failed in, with the inputs it pinned (config values, tokens,
   messages), skipping the outputs that have a receipt, then runs new work. This repeats while the batch has been
   started fewer than `runtime.state.max_job_attempts` times (default 3, the first run included; `--max-job-attempts
@@ -628,8 +763,11 @@ with the same keys and defaults as a source stream's `policy:` and a SparkJob's:
 - `retry {max_attempts, backoff, max_delay, codes}` — a transient read or write is retried through the one shared
   retry. On a call step the connector's own retries apply; on a `read` step or an output a transient I/O error is
   retried.
-- `rate_limit {requests, per}` and `page_size` — throttle and page a **call step** (`page_size` also bounds the batch
-  size records load in; an HTTP step's `paginator` is in its `operation:`).
+- `rate_limit {requests, per, shared_by}` and `page_size` — throttle and page a **call step** (`page_size` also
+  bounds the batch size records load in; an HTTP step's `paginator` is in its `operation:`). A connection's
+  `policy.rate_limit` covers its call steps and apply outputs; with `shared_by` (e.g.
+  `"{{ config.login_customer_id }}"`) every step, output and fan-out pass through that connection with the same value
+  shares one limiter in the run.
 - `timeout` (seconds, or a duration like `30s`) — bounds each call, read or write.
 - `on_error: fail | skip | warn` — `fail` (default) fails the batch; `skip`/`warn` tolerate a failed step (an empty
   placeholder table lets dependents run) or output (a skipped receipt lets the batch complete), `warn` only logging.

@@ -26,6 +26,7 @@ CONNECTORS = "streamwright.connectors"
 SPARK_LAUNCHERS = "streamwright.spark.launchers"
 COMMANDS = "streamwright.commands"
 JOB_KINDS = "streamwright.job_kinds"
+SERVICE_CONFIGS = "streamwright.service_configs"        # a long-running command's file (console.yaml): a ServiceConfig
 
 # Replace this callable in embedding applications and tests; no plug-in is imported to inspect metadata.
 entry_point_source = importlib.metadata.entry_points

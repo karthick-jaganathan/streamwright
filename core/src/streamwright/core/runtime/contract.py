@@ -56,6 +56,7 @@ from streamwright.core.runtime.contract_terms import (
     is_secret_reference,
     types_of,
 )
+from streamwright.core.runtime.error_rules import CODE, MESSAGE_PATTERN, rule_problems
 from streamwright.core.runtime.issues import Issue
 from streamwright.core.runtime.redact import Redactor
 
@@ -129,6 +130,10 @@ class ConnectorDefinition:
     describe_type: str | None = None
     # the provider error codes worth retrying by default (data, not code); a stream's `retry.codes` replace them
     retry_codes: tuple[str | int, ...] = ()
+    # the fields of a rejected apply row's error beyond its code and message (RowResult.details, e.g. Meta's
+    # subcode): what error_rules may match; and the connector's own rules, checked after a job's (runtime.error_rules)
+    error_fields: tuple[str, ...] = ()
+    error_rules: tuple[Mapping[str, Any], ...] = ()
     # the vendor library's logger names (for --log NAME=LEVEL); `streamwright connectors` lists them
     loggers: tuple[str, ...] = ()
     # the DuckDB extensions its source and DuckDB adapters load (e.g. httpfs); `streamwright connectors` lists them
@@ -142,6 +147,9 @@ class ConnectorDefinition:
         object.__setattr__(self, "query_builders", MappingProxyType(dict(self.query_builders)))
         object.__setattr__(self, "secret_key_patterns", tuple(self.secret_key_patterns))
         object.__setattr__(self, "retry_codes", tuple(self.retry_codes))
+        object.__setattr__(self, "error_fields", tuple(self.error_fields))
+        object.__setattr__(self, "error_rules", tuple(MappingProxyType(dict(rule)) if isinstance(rule, Mapping)
+                                                      else rule for rule in self.error_rules))
         object.__setattr__(self, "loggers", (self.loggers,) if isinstance(self.loggers, str) else tuple(self.loggers))
         object.__setattr__(self, "duckdb_extensions", tuple(self.duckdb_extensions))
         if not all(isinstance(name, str) and NAME_PATTERN.match(name) for name in self.duckdb_extensions):
@@ -151,6 +159,15 @@ class ConnectorDefinition:
                                   % self.name)
         if not all(isinstance(code, (str, int)) and not isinstance(code, bool) for code in self.retry_codes):
             raise DefinitionError("connector %s: retry_codes are provider error codes (text or integers)" % self.name)
+        if not all(isinstance(name, str) and NAME_PATTERN.match(name) for name in self.error_fields) or \
+                set(self.error_fields) & {CODE, MESSAGE_PATTERN}:
+            raise DefinitionError("connector %s: error_fields are field names (not code or message_pattern)" %
+                                  self.name)
+        problems = [problem for index, rule in enumerate(self.error_rules)
+                    for problem in rule_problems(dict(rule) if isinstance(rule, Mapping) else rule, self.error_fields,
+                                                 "error_rules[%d]" % index)]
+        if problems:
+            raise DefinitionError("connector %s: %s" % (self.name, "; ".join(problems)))
         if not NAME_PATTERN.match(self.name) or not self.title or not self.family:
             raise DefinitionError("connector %r: a name ([a-z][a-z0-9_]*), a title and a family" % self.name)
         check_unique("connector %s connection" % self.name, [item.name for item in self.connection])
@@ -288,6 +305,8 @@ class ConnectorDefinition:
                 "vendor_arguments": True, "dynamic_surface": self.surface is not None,
                 "describes_types": self.describe_type is not None,
                 "retry_codes": list(self.retry_codes),
+                "error_fields": list(self.error_fields),
+                "error_rules": [dict(rule) for rule in self.error_rules],
                 "operations": [item.describe() for item in self.operations],
                 "capabilities": {item.engine: self.capabilities_for(item).describe(self.operations_for(item))
                                  for item in capabilities if item.engine in self.engines},

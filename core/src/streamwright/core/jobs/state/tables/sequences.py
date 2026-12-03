@@ -15,7 +15,7 @@
 # * limitations under the License.
 # **************************************************************************/
 
-"""Table sw_sequences: the run counter of each job and scope (never lowered, even when runs are purged)."""
+"""Table sw_sequences: the counters of each job, batch numbers and lease epochs, never lowered."""
 
 from sqlalchemy import BigInteger, Column, PrimaryKeyConstraint, String, Table
 
@@ -27,10 +27,11 @@ sw_sequences = Table(
     "sw_sequences",
     metadata,
     Column("job_name", String(KEY_LEN), nullable=False, comment="Pipeline (job manifest) name."),
-    Column("scope", String(KEY_LEN), nullable=False, server_default="", comment="State scope; empty for none."),
-    Column("last_sequence", BigInteger, nullable=False, comment="The highest run sequence issued so far."),
+    Column("last_sequence", BigInteger, nullable=False, comment="The highest batch number issued so far."),
+    Column("last_epoch", BigInteger, nullable=False, comment="The highest lease epoch issued so far."),
     created_at_column(),
     updated_at_column(),
-    PrimaryKeyConstraint("job_name", "scope", name="pk_sw_sequences"),
-    comment="Run counters per job and scope; Delta transaction versions come from them.",
+    PrimaryKeyConstraint("job_name", name="pk_sw_sequences"),
+    comment="A job's two counters: its batch numbers (consecutive; Delta transaction versions) and its lease epochs; "
+            "the row lock serializes the job's lease changes.",
 )

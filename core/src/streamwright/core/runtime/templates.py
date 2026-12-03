@@ -167,7 +167,7 @@ def evaluate(expression, scopes):
     parts = split_outside_quotes(expression, "|")
     scope, _, attribute = parts[0].partition(".")
     if scope == "today":
-        value = scopes.get("today") or datetime.date.today()
+        value = scopes.get("today") or datetime.datetime.now(datetime.UTC).date()
     elif scope not in scopes:
         raise TemplateError("{{ %s }} is not available here" % expression.strip())
     elif not attribute:

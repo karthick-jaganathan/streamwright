@@ -17,7 +17,8 @@
 
 """
 The DuckDB session of one job run: an in-memory database where step views and tables live as TEMP objects, with
-every connection set up by its adapter (attached catalogs, scoped secrets, extensions).
+every connection set up by its adapter (attached catalogs, scoped secrets, extensions) and the job's macros
+(`macros:`, core.sql.macros) made first, so every step can call them.
 
 All step and write SQL runs on `con`, so `runtime.timeout_seconds` can interrupt it. Other threads (the lease
 heartbeat's state store) use their own cursors from `connection_factory()`.
@@ -30,7 +31,9 @@ import time
 
 import duckdb
 
+from streamwright.core.runtime.logs import fields
 from streamwright.core.runtime.logs.sql import logged
+from streamwright.core.sql.macros import load_macros
 from streamwright.core.sql.quote import quote_ident, quote_literal
 
 __all__ = ["Session", "SessionError"]
@@ -43,10 +46,11 @@ class SessionError(Exception):
 
 
 class Session:
-    def __init__(self, runtime=None, writable=(), base_dir=None):
+    def __init__(self, runtime=None, writable=(), base_dir=None, macros=None):
         """
         `writable`: the connection names something writes to (outputs, the state store); `base_dir`: the job's
-        folder, which relative local paths of connections start at (the working directory when None).
+        folder, which relative local paths of connections start at (the working directory when None) and its
+        `macros` files (raises MacroError).
         """
         self.runtime = runtime or {}
         self.base_dir = base_dir
@@ -59,11 +63,21 @@ class Session:
         self._timer = None
         try:
             self._configure_runtime()
+            self.macros = load_macros(macros, base_dir)
+            self.macros.install(self._raw)
         except Exception:
             self.close()
             raise
+        for line in self.macros.described():
+            LOG.info(line, extra=fields(event="macros"))
+
+    @property
+    def timezone(self):
+        """runtime.timezone: the SQL session's TimeZone (current_date, timestamptz text) and the dates of paths."""
+        return self.runtime.get("timezone") or "UTC"
 
     def _configure_runtime(self):
+        self.con.execute("SET TimeZone = %s" % quote_literal(self.timezone))
         if self.runtime.get("threads"):
             self.con.execute("SET threads = %d" % int(self.runtime["threads"]))
         if self.runtime.get("memory_limit"):

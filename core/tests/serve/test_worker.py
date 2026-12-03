@@ -35,6 +35,7 @@ import pytest
 from streamwright.core.jobs.duckdb.results import RunResult
 from streamwright.core.jobs.state.requests import RateLimitedError
 from streamwright.core.jobs.state.url import open_url
+from streamwright.core.runtime.logs.run_file import RunLogSettings
 from streamwright.core.serve import cli as serve_cli
 from streamwright.core.serve import worker as worker_module
 from streamwright.core.serve.worker import Worker, execute_run, run_summary
@@ -185,6 +186,19 @@ def test_the_runs_process_ignores_the_signals_that_stop_its_worker(feed):
     assert outcome[:3] == (True, outcome[1], None) and outcome[1]["outputs"][0]["rows"] == 1
 
 
+def test_each_run_takes_the_workers_run_log_settings(feed, tmp_path):
+    service = feed.service()
+    _enqueue(service, _config())
+    settings, seen = RunLogSettings(str(tmp_path / "logs")), {}
+
+    def held(manifest, options, timeout, log_settings, lost=None):
+        seen.update(options)
+        return False, None, "lease-held", "job client_feed: the lease is held by another worker"
+
+    assert feed.worker(service, execute=held, run_logs=settings).run_one() is not None
+    assert seen["run_logs"] == settings and seen["log_row_values"] is False
+
+
 def test_a_run_whose_job_lease_is_held_waits_in_the_queue(feed, monkeypatch):
     service = feed.service()
     run_id = _enqueue(service, _config())
@@ -269,6 +283,21 @@ def _hold_the_claim(store, monkeypatch):
 
     monkeypatch.setattr(store, "_x", execute)
     return updated, release
+
+
+def test_runs_are_listed_by_any_listed_column_in_any_case_and_either_order(queue):
+    for job, caller in (("b.export", "Zed"), ("A.import", "amy"), ("c.sync", "Bob")):
+        queue.enqueue_request(job_name=job, principal=caller, body_sha256="0" * 64, inputs={}, request_id="r")
+    jobs = [run["job_name"] for run in queue.list_requests(sort="job_name", descending=False)]
+    assert jobs == ["A.import", "b.export", "c.sync"]                                    # not "A" < "b" by bytes
+    assert [run["principal"] for run in queue.list_requests(sort="principal", descending=True, limit=2)] == [
+        "Zed", "Bob"]
+    assert queue.list_requests(limit=1)[0]["job_name"] == "c.sync"                    # newest first by default
+    with pytest.raises(ValueError, match="sort: one of"):
+        queue.list_requests(sort="inputs")
+    conditions = [("caller", "not_equals", "zed"), ("job", "contains", ".")]
+    assert [run["job_name"] for run in queue.list_requests(conditions=conditions)] == ["c.sync", "A.import"]
+    assert queue.count_requests(("queued",), conditions=[("job", "starts_with", "A.")]) == 1
 
 
 @pytest.mark.parametrize("scopes,concurrency", [(("s1", "s1"), None), (("s1", "s2"), {"j": 1})])
@@ -382,13 +411,15 @@ def test_a_finished_run_logs_its_queue_wait_and_run_time(feed, caplog):
 
 def test_a_worker_with_processes_runs_that_many_workers(feed, monkeypatch):
     started = []
+    monkeypatch.delenv("STREAMWRIGHT_LOG_DIR", raising=False)
 
     class Recorder:
-        def __init__(self, jobs, store, *, log_settings=None, worker_id=None):
-            self.worker_id = worker_id or "default"
+        def __init__(self, jobs, store, *, log_settings=None, worker_id=None, run_logs=None):
+            self.worker_id, self.run_logs = worker_id or "default", run_logs
 
         def run(self, stop):
             started.append((self.worker_id, threading.current_thread() is threading.main_thread()))
+            assert self.run_logs is False                       # no --log-dir, no STREAMWRIGHT_LOG_DIR
 
     monkeypatch.setattr(serve_cli, "Worker", Recorder)
     monkeypatch.setattr(serve_cli, "_service", lambda args: (types.SimpleNamespace(jobs={}, store=None), None))

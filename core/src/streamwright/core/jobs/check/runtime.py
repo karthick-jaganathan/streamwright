@@ -15,8 +15,9 @@
 # * limitations under the License.
 # **************************************************************************/
 
-"""Section: runtime (state store placement; the rest is in the rule tables)."""
+"""Section: runtime (state store placement, the time zone; the rest is in the rule tables)."""
 
+from streamwright.core.config.timezones import timezone_setting_problem
 from streamwright.core.jobs.check.findings import connections_of
 from streamwright.core.jobs.locking import check_state_lock
 
@@ -25,6 +26,11 @@ __all__ = ["check_engine_rules", "check_runtime"]
 
 def check_runtime(job, rules, findings):
     runtime = job.get("runtime")
+    if isinstance(runtime, dict) and runtime.get("timezone") is not None:
+        spec = job.get("spec") if isinstance(job.get("spec"), dict) else {}
+        problem = timezone_setting_problem(runtime["timezone"], spec.get("config"))
+        if problem is not None:
+            findings.error(problem[0], ("runtime", "timezone"), problem[1])
     state = runtime.get("state") if isinstance(runtime, dict) else None
     if not isinstance(state, dict):
         return

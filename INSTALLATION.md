@@ -31,7 +31,8 @@ make install-connectors     # every connector (`make help` lists them)
 | dist | `make install MODE=dist` | builds the distributions into `/tmp/sdist/streamwright`, then installs from there |
 
 Options: `PYTHON=path/to/python` (default: the active environment's `python`), `FORCE_DEPS=true` (reinstall the
-dependencies), `EXTRAS=serve` (core's extras, comma-separated).
+dependencies), `EXTRAS=serve` (core's extras, comma-separated). The console is a package of its own:
+`pip install streamwright-console` ([streamwright-console](https://github.com/karthick-jaganathan/streamwright-console)).
 
 A service (`streamwright serve` and `worker`) on a systemd host: `sudo streamwright systemd install` (or
 `sudo make install-systemd PYTHON=/opt/streamwright/venv/bin/python`) installs its units; see the serve docs.

@@ -44,8 +44,8 @@ from streamwright.connectors.google_ads.surface import (
 from streamwright.core.sdk import ConnectorError, suggest
 from streamwright.core.sdk.contract import ResolvedConnection
 
-__all__ = ["GoogleAdsConnection", "RejectedCallError", "connect", "customer_id", "error_code", "field_path",
-           "located_message", "operation_index", "read_pages", "remember_tokens", "rows", "sdk_version",
+__all__ = ["GoogleAdsConnection", "RejectedCallError", "connect", "customer_id", "error_code", "error_details",
+           "field_path", "located_message", "operation_index", "read_pages", "remember_tokens", "rows", "sdk_version",
            "supported_versions", "translate_error", "validate_connection"]
 
 CREDENTIALS: Final = ("developer_token", "client_id", "client_secret", "refresh_token")
@@ -292,6 +292,18 @@ def operation_index(error: Any) -> int | None:
     return int(first.index) if first is not None and first.HasField("index") else None
 
 
+def error_details(error: Any) -> dict[str, str]:
+    """
+    A GoogleAdsError's fields beyond its code and message (the connector's error_fields, what error rules match): its
+    `category` (the kind of its code: conversion_upload_error, authorization_error, quota_error, ...) and the `field`
+    of its operation it is about (gclid).
+    """
+    code = error.error_code
+    category = type(code).pb(code).WhichOneof("error_code")
+    path = field_path(error.location.field_path_elements[1:])
+    return {key: value for key, value in (("category", category), ("field", path)) if value}
+
+
 def located_message(error: Any) -> str:
     """Google's message and the field it is about within its operation (`create.manual_cpc`, `gclid`)."""
     path = field_path(error.location.field_path_elements[1:])
@@ -301,10 +313,10 @@ def located_message(error: Any) -> str:
 class RejectedCallError(ConnectorError):
     """
     A call Google rejected whole (nothing applied) with errors located on its operations: `located` is {operation
-    index: [(error code, message)]}.
+    index: [(error code, message, its error_details)]}.
     """
 
-    def __init__(self, message: str, *, located: dict[int, list[tuple[str, str]]], **kwargs: Any):
+    def __init__(self, message: str, *, located: dict[int, list[tuple[str, str, dict[str, str]]]], **kwargs: Any):
         super().__init__(message, **kwargs)
         self.located = located
 
@@ -328,16 +340,17 @@ def _call_details(call: Any) -> tuple[Any, str | None]:
 
 def _connector_error(status: str | None, failure: Any, request_id: str | None, message: str | None) -> ConnectorError:
     """A ConnectorError from a gRPC status and the Google Ads failure that came with it."""
-    codes, details, retry_after = [], [], None
-    located: dict[int, list[tuple[str, str]]] = {}
+    codes, details, retry_after, first = [], [], None, None
+    located: dict[int, list[tuple[str, str, dict[str, str]]]] = {}
     for error in (failure.errors if failure is not None else ()):
+        first = first or error_details(error)
         code = error_code(error)
         codes.append(code)
         path = field_path(error.location.field_path_elements)
         details.append("%s: %s%s" % (code, error.message, " (%s)" % path if path else ""))
         index = operation_index(error)
         if index is not None:
-            located.setdefault(index, []).append((code, located_message(error)))
+            located.setdefault(index, []).append((code, located_message(error), error_details(error)))
         delay = error.details.quota_error_details.retry_delay
         seconds = delay.total_seconds() if hasattr(delay, "total_seconds") else getattr(delay, "seconds", 0)
         if seconds:
@@ -347,8 +360,9 @@ def _connector_error(status: str | None, failure: Any, request_id: str | None, m
     text = "google_ads: %s%s" % ("; ".join(details) or message or status or "unknown error",
                                  " (request id %s)" % request_id if request_id else "")
     if located:
-        return RejectedCallError(text, located=located, codes=(*codes, status), retry_after=retry_after)
-    return ConnectorError(text, codes=(*codes, status), retry_after=retry_after)
+        return RejectedCallError(text, located=located, codes=(*codes, status), retry_after=retry_after,
+                                 details=first)
+    return ConnectorError(text, codes=(*codes, status), retry_after=retry_after, details=first)
 
 
 def translate_error(exc: Exception) -> ConnectorError | None:

@@ -23,12 +23,12 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "streamwright~=0.2.0",
+    "streamwright~=0.3.0",
     "confluent-kafka>=2.4",
 ]
 
 [project.optional-dependencies]
-spark = ["streamwright-spark[spark]~=0.2.0"]
+spark = ["streamwright-spark[spark]~=0.3.0"]
 msk-iam = ["aws-msk-iam-sasl-signer-python>=1.0"]
 
 [project.urls]

@@ -4,6 +4,7 @@
   "definitions": {
     "async_job": {
       "additionalProperties": false,
+      "description": "A report-style request: submit a job, poll its status until it is done, then download its file or read its results.",
       "oneOf": [
         {
           "required": [
@@ -91,6 +92,7 @@
       "type": "object"
     },
     "auth": {
+      "description": "How requests sign in: a built-in HTTP scheme by `type` (oauth2_refresh_token, api_key, bearer, basic), or an installed connector (`provider`).",
       "else": {
         "allOf": [
           {
@@ -283,8 +285,237 @@
       ],
       "type": "object"
     },
+    "connection": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "duckdb"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "database file, or :memory:",
+                "type": "string"
+              },
+              "provider": {
+                "enum": [
+                  "postgres",
+                  "mysql",
+                  "duckdb",
+                  "sqlite"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "mysql"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "database": {
+                "description": "the database (also the schema of a table named without one)",
+                "type": "string"
+              },
+              "dsn": {
+                "description": "a mysql:// URL or key=value pairs (instead of the keys)",
+                "type": "string"
+              },
+              "host": {
+                "description": "a host name or an IP address",
+                "type": "string"
+              },
+              "options": {
+                "description": "more connection parameters: socket and ssl_* files",
+                "type": [
+                  "object",
+                  "string"
+                ]
+              },
+              "password": {
+                "description": "the user's password",
+                "type": "string"
+              },
+              "port": {
+                "description": "default 3306",
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "provider": {
+                "enum": [
+                  "postgres",
+                  "mysql",
+                  "duckdb",
+                  "sqlite"
+                ],
+                "type": "string"
+              },
+              "sslmode": {
+                "description": "the TLS mode",
+                "type": "string"
+              },
+              "statement_timeout": {
+                "description": "interrupts a source statement running longer: seconds, or e.g. 500ms, 30s, 5min",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "user": {
+                "description": "the user",
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "postgres"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "database": {
+                "description": "the database",
+                "type": "string"
+              },
+              "dsn": {
+                "description": "a postgresql:// URL or libpq key=value pairs (instead of the connection keys)",
+                "type": "string"
+              },
+              "host": {
+                "description": "a host name, an IP address or a unix socket directory",
+                "type": "string"
+              },
+              "options": {
+                "description": "more libpq connection parameters, e.g. {connect_timeout: \"10\"}",
+                "type": [
+                  "object",
+                  "string"
+                ]
+              },
+              "password": {
+                "description": "the role's password",
+                "type": "string"
+              },
+              "port": {
+                "description": "default 5432",
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "provider": {
+                "enum": [
+                  "postgres",
+                  "mysql",
+                  "duckdb",
+                  "sqlite"
+                ],
+                "type": "string"
+              },
+              "sslmode": {
+                "description": "libpq's sslmode",
+                "type": "string"
+              },
+              "statement_timeout": {
+                "description": "the server's statement_timeout for every statement: seconds, or e.g. 500ms, 30s, 5min",
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "user": {
+                "description": "the role",
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "sqlite"
+              }
+            },
+            "required": [
+              "provider"
+            ]
+          },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "the database file, relative to the source's folder",
+                "type": "string"
+              },
+              "provider": {
+                "enum": [
+                  "postgres",
+                  "mysql",
+                  "duckdb",
+                  "sqlite"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ],
+      "description": "A database its lookups query or its state store lives in",
+      "properties": {
+        "provider": {
+          "enum": [
+            "postgres",
+            "mysql",
+            "duckdb",
+            "sqlite"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
     "export": {
       "additionalProperties": false,
+      "description": "One output of a stream: the step whose rows it writes, their primary key and its file name.",
       "properties": {
         "<<": {},
         "description": {
@@ -342,6 +573,7 @@
           }
         }
       ],
+      "description": "An HTTP request: its path (after http.base_url), method, params, headers and JSON body, and how its records and pages are read.",
       "properties": {
         "<<": {},
         "headers": {
@@ -386,6 +618,7 @@
     },
     "incremental": {
       "additionalProperties": false,
+      "description": "Incremental reads by date: the cursor field, the first run's start, the window each read covers and the days read again (lookback).",
       "properties": {
         "<<": {},
         "cursor_field": {
@@ -556,6 +789,7 @@
           }
         }
       ],
+      "description": "One input: its type, whether it is required, its default and the values it accepts.",
       "properties": {
         "<<": {},
         "default": {
@@ -578,6 +812,9 @@
             "boolean",
             "date"
           ]
+        },
+        "lookup": {
+          "$ref": "#/definitions/input_lookup"
         },
         "max_length": {
           "description": "The longest text value.",
@@ -614,10 +851,29 @@
       ],
       "type": "object"
     },
+    "input_lookup": {
+      "additionalProperties": false,
+      "description": "where the input's value comes from when it is not given explicitly (--set, --config, --secrets, STREAMWRIGHT_SECRET_*)",
+      "properties": {
+        "field": {
+          "description": "a dot path or column in its value (credentials.clientId, items[0].id); default: the whole value",
+          "type": "string"
+        },
+        "from": {
+          "description": "a lookup of spec.lookups, or the fan_out item (its `as`)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from"
+      ],
+      "type": "object"
+    },
     "inputs": {
       "additionalProperties": {
         "$ref": "#/definitions/input"
       },
+      "description": "Inputs by name: spec.config (values given with --set) or spec.secrets (STREAMWRIGHT_SECRET_<NAME> or --secrets).",
       "propertyNames": {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "type": "string"
@@ -629,6 +885,7 @@
     },
     "job_request": {
       "additionalProperties": false,
+      "description": "A step of an async job (its submit or its results): the operation it invokes.",
       "properties": {
         "<<": {},
         "operation": {
@@ -640,8 +897,690 @@
       ],
       "type": "object"
     },
+    "lookups": {
+      "additionalProperties": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "aws_secretsmanager"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "additionalProperties": false,
+              "properties": {
+                "format": {
+                  "default": "auto",
+                  "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                  "enum": [
+                    "auto",
+                    "text",
+                    "json",
+                    "json_string"
+                  ],
+                  "type": "string"
+                },
+                "region": {
+                  "type": "string"
+                },
+                "secret_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "database",
+                    "command",
+                    "function",
+                    "aws_secretsmanager",
+                    "files",
+                    "sql"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "secret_id"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "command"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "additionalProperties": false,
+              "properties": {
+                "command": {
+                  "description": "the program and its arguments (no shell); {{ config.* }}, {{ secrets.* }} and the fan_out item's {{ <as>.* }} are rendered; pass sensitive values on stdin, not here",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "format": {
+                  "default": "auto",
+                  "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                  "enum": [
+                    "auto",
+                    "text",
+                    "json",
+                    "json_string"
+                  ],
+                  "type": "string"
+                },
+                "stdin": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "default": "30s",
+                  "description": "seconds, or 30s, 5m: the command is killed after",
+                  "type": [
+                    "number",
+                    "string"
+                  ]
+                },
+                "type": {
+                  "enum": [
+                    "database",
+                    "command",
+                    "function",
+                    "aws_secretsmanager",
+                    "files",
+                    "sql"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "database"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "additionalProperties": false,
+              "properties": {
+                "connection": {
+                  "description": "a postgres, mysql, duckdb or sqlite connection",
+                  "type": "string"
+                },
+                "format": {
+                  "default": "auto",
+                  "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                  "enum": [
+                    "auto",
+                    "text",
+                    "json",
+                    "json_string"
+                  ],
+                  "type": "string"
+                },
+                "params": {
+                  "description": "name -> value, e.g. {{ config.client_id }}",
+                  "type": "object"
+                },
+                "query": {
+                  "description": ":name parameters are bound; a list expands to (?, ?, ...) for IN, a missing one binds NULL",
+                  "type": "string"
+                },
+                "rows": {
+                  "default": "one",
+                  "description": "one: exactly one row; many: a list of rows (for runtime.fan_out.over)",
+                  "enum": [
+                    "one",
+                    "many"
+                  ],
+                  "type": "string"
+                },
+                "secret_fields": {
+                  "description": "columns masked as soon as they are read",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "transforms": {
+                  "additionalProperties": {
+                    "allOf": [
+                      {
+                        "if": {
+                          "properties": {
+                            "type": {
+                              "const": "builtin"
+                            }
+                          },
+                          "required": [
+                            "type"
+                          ]
+                        },
+                        "then": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "apply": {
+                              "enum": [
+                                "base64",
+                                "base64url",
+                                "hex",
+                                "json"
+                              ],
+                              "type": "string"
+                            },
+                            "format": {
+                              "default": "auto",
+                              "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                              "enum": [
+                                "auto",
+                                "text",
+                                "json",
+                                "json_string"
+                              ],
+                              "type": "string"
+                            },
+                            "type": {
+                              "enum": [
+                                "function",
+                                "command",
+                                "builtin"
+                              ],
+                              "type": "string"
+                            },
+                            "value": {
+                              "description": "e.g. {{ row.b64_secret }}",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "apply",
+                            "value"
+                          ]
+                        }
+                      },
+                      {
+                        "if": {
+                          "properties": {
+                            "type": {
+                              "const": "command"
+                            }
+                          },
+                          "required": [
+                            "type"
+                          ]
+                        },
+                        "then": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "command": {
+                              "description": "the program and its arguments (no shell); {{ config.* }}, {{ secrets.* }} and the fan_out item's {{ <as>.* }} are rendered; pass sensitive values on stdin, not here",
+                              "items": {
+                                "type": "string"
+                              },
+                              "minItems": 1,
+                              "type": "array"
+                            },
+                            "format": {
+                              "default": "auto",
+                              "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                              "enum": [
+                                "auto",
+                                "text",
+                                "json",
+                                "json_string"
+                              ],
+                              "type": "string"
+                            },
+                            "stdin": {
+                              "description": "written to the command's stdin, e.g. {{ row.encrypted_token }}",
+                              "type": "string"
+                            },
+                            "timeout": {
+                              "default": "30s",
+                              "description": "seconds, or 30s, 5m: the command is killed after",
+                              "type": [
+                                "number",
+                                "string"
+                              ]
+                            },
+                            "type": {
+                              "enum": [
+                                "function",
+                                "command",
+                                "builtin"
+                              ],
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "if": {
+                          "properties": {
+                            "type": {
+                              "const": "function"
+                            }
+                          },
+                          "required": [
+                            "type"
+                          ]
+                        },
+                        "then": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "arguments": {
+                              "description": "keyword arguments; {{ row.COLUMN }} is the row's column",
+                              "type": "object"
+                            },
+                            "format": {
+                              "default": "auto",
+                              "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                              "enum": [
+                                "auto",
+                                "text",
+                                "json",
+                                "json_string"
+                              ],
+                              "type": "string"
+                            },
+                            "function": {
+                              "description": "module:function",
+                              "type": "string"
+                            },
+                            "type": {
+                              "enum": [
+                                "function",
+                                "command",
+                                "builtin"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "function"
+                          ]
+                        }
+                      }
+                    ],
+                    "description": "a value computed from each row (decrypt, decode); runs when the row is used, its input and output masked",
+                    "properties": {
+                      "format": {
+                        "default": "auto",
+                        "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                        "enum": [
+                          "auto",
+                          "text",
+                          "json",
+                          "json_string"
+                        ],
+                        "type": "string"
+                      },
+                      "type": {
+                        "enum": [
+                          "function",
+                          "command",
+                          "builtin"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "object"
+                },
+                "type": {
+                  "enum": [
+                    "database",
+                    "command",
+                    "function",
+                    "aws_secretsmanager",
+                    "files",
+                    "sql"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "connection",
+                "query"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "files"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "additionalProperties": false,
+              "properties": {
+                "connection": {
+                  "description": "a connection whose connector holds files (it lists them)",
+                  "type": "string"
+                },
+                "days": {
+                  "additionalProperties": false,
+                  "description": "{last: N}: {day:FORMAT} is each of the last N days, today included",
+                  "properties": {
+                    "last": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "last"
+                  ],
+                  "type": "object"
+                },
+                "folders": {
+                  "additionalProperties": false,
+                  "description": "{newest: N, match: REGEX}: {folder} is each of the N folders whose names sort last",
+                  "properties": {
+                    "match": {
+                      "type": "string"
+                    },
+                    "newest": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "newest"
+                  ],
+                  "type": "object"
+                },
+                "for_each": {
+                  "description": "a rows: many lookup: one listing per row, {{ row.COLUMN }} in path and the row's columns on each file",
+                  "type": "string"
+                },
+                "format": {
+                  "default": "auto",
+                  "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                  "enum": [
+                    "auto",
+                    "text",
+                    "json",
+                    "json_string"
+                  ],
+                  "type": "string"
+                },
+                "hours": {
+                  "additionalProperties": false,
+                  "description": "{last: N}: {hour:FORMAT} is each of the last N hours",
+                  "properties": {
+                    "last": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "last"
+                  ],
+                  "type": "object"
+                },
+                "max_files": {
+                  "default": 10000,
+                  "description": "the most files one listing keeps: more fails the lookup (never a silent cut)",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "modified_after": {
+                  "description": "only files modified after this: a duration (30d, 12h) or an ISO time",
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "params": {
+                  "description": "name -> value of the sql's :name parameters (a list after IN expands), e.g. {{ config.account_ids }}",
+                  "type": "object"
+                },
+                "path": {
+                  "description": "a file or glob in the connection's roots (relative to the first), as a read's path: with {day}, {hour}, {folder} or {today}; {{ row.* }} with for_each",
+                  "type": "string"
+                },
+                "path_pattern": {
+                  "description": "a regex over each file's path: its named groups become columns (null when it does not match)",
+                  "type": "string"
+                },
+                "sql": {
+                  "description": "a SELECT over the table `files` that shapes the listing; :name parameters come from params",
+                  "type": "string"
+                },
+                "timezone": {
+                  "description": "the time zone of the path's dates (default: runtime.timezone)",
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "database",
+                    "command",
+                    "function",
+                    "aws_secretsmanager",
+                    "files",
+                    "sql"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "connection",
+                "path"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "function"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "type": "object"
+                },
+                "format": {
+                  "default": "auto",
+                  "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                  "enum": [
+                    "auto",
+                    "text",
+                    "json",
+                    "json_string"
+                  ],
+                  "type": "string"
+                },
+                "function": {
+                  "description": "module:function, called with arguments",
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "database",
+                    "command",
+                    "function",
+                    "aws_secretsmanager",
+                    "files",
+                    "sql"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "function"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "sql"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "additionalProperties": false,
+              "properties": {
+                "format": {
+                  "default": "auto",
+                  "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+                  "enum": [
+                    "auto",
+                    "text",
+                    "json",
+                    "json_string"
+                  ],
+                  "type": "string"
+                },
+                "log": {
+                  "additionalProperties": false,
+                  "description": "log rows once the lookup runs (streamwright.lookups): `lookup <name>: <message>` per row, up to max_rows, e.g. the feeds skipped",
+                  "properties": {
+                    "level": {
+                      "default": "info",
+                      "enum": [
+                        "debug",
+                        "info",
+                        "warning"
+                      ],
+                      "type": "string"
+                    },
+                    "max_rows": {
+                      "default": 20,
+                      "description": "the most rows logged per batch; more are summed up in one line",
+                      "maximum": 1000,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "message": {
+                      "description": "the line logged per row: text with {column} placeholders of the step's columns",
+                      "type": "string"
+                    },
+                    "sql": {
+                      "description": "a SELECT over the same tables (default: the query's rows)",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ],
+                  "type": "object"
+                },
+                "params": {
+                  "description": "name -> value, e.g. {{ config.client_id }}",
+                  "type": "object"
+                },
+                "query": {
+                  "description": "DuckDB SQL over the tables, in memory (no files, no network); :name parameters are bound",
+                  "type": "string"
+                },
+                "rows": {
+                  "default": "one",
+                  "description": "one: exactly one row; many: a list of rows (for runtime.fan_out.over)",
+                  "enum": [
+                    "one",
+                    "many"
+                  ],
+                  "type": "string"
+                },
+                "tables": {
+                  "description": "the lookups (rows) the query reads, each a table named after it",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "type": {
+                  "enum": [
+                    "database",
+                    "command",
+                    "function",
+                    "aws_secretsmanager",
+                    "files",
+                    "sql"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query",
+                "tables"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "format": {
+            "default": "auto",
+            "description": "auto: JSON when it is JSON (a JSON string holding JSON is unwrapped), else text; text: never parsed; json; json_string: JSON serialized in a JSON string",
+            "enum": [
+              "auto",
+              "text",
+              "json",
+              "json_string"
+            ],
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "database",
+              "command",
+              "function",
+              "aws_secretsmanager",
+              "files",
+              "sql"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "description": "values fetched at run time, before anything connects; command and function lookups and transforms need --allow-lookup-exec",
+      "type": "object"
+    },
     "operation": {
-      "description": "What the request invokes on the auth.provider connector, which decides the kind: a call (service, method, arguments) of an SDK connector, or an HTTP request (path, method, params, ...).",
+      "description": "What a request invokes: a call (service, method, arguments) of an SDK connector, or an HTTP request (path, method, params, ...).",
       "oneOf": [
         {
           "$ref": "#/definitions/call"
@@ -854,6 +1793,7 @@
           }
         }
       ],
+      "description": "How a request reads every page, by `type`: none, offset, cursor, page_number or link_header.",
       "properties": {
         "type": {
           "enum": [
@@ -871,6 +1811,7 @@
       "type": "object"
     },
     "partition": {
+      "description": "The stream runs once per partition: per listed value, per value of a parent stream's field, or per distinct combination of a parent's fields.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -949,6 +1890,7 @@
     },
     "poll_condition": {
       "additionalProperties": false,
+      "description": "A test of the status response: the value at `path` equals a value, or is in a list.",
       "properties": {
         "<<": {},
         "equals": {},
@@ -1028,6 +1970,7 @@
     },
     "rate_limit": {
       "additionalProperties": false,
+      "description": "At most `requests` requests every `per`, e.g. 10 per 1s.",
       "properties": {
         "<<": {},
         "per": {
@@ -1038,6 +1981,13 @@
         "requests": {
           "minimum": 1,
           "type": "integer"
+        },
+        "shared_by": {
+          "description": "One limiter for everything a run does through this connector with the same value (its fan-out passes, steps and outputs), e.g. {{ config.account_id }}.",
+          "type": [
+            "string",
+            "integer"
+          ]
         }
       },
       "required": [
@@ -1048,6 +1998,7 @@
     },
     "records": {
       "additionalProperties": false,
+      "description": "Where a response holds its records: the dotted `path` of the list; `explode`: a list field whose items become records (keeping the parent's other fields).",
       "properties": {
         "<<": {},
         "explode": {
@@ -1075,6 +2026,7 @@
           ]
         }
       },
+      "description": "One named request of a stream (an operation or an async job): its rows are a table of the stream's SQL.",
       "oneOf": [
         {
           "not": {
@@ -1135,6 +2087,7 @@
       "type": "object"
     },
     "request_partition": {
+      "description": "A request runs once per partition: per listed value, per value of an earlier request's or step's field, or per combination of fields; see batch_size.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -1232,6 +2185,7 @@
     },
     "retry": {
       "additionalProperties": false,
+      "description": "Which failures are tried again (HTTP status or provider error codes), how often, and the wait between tries.",
       "properties": {
         "<<": {},
         "backoff": {
@@ -1262,8 +2216,77 @@
       },
       "type": "object"
     },
+    "runtime": {
+      "additionalProperties": false,
+      "description": "The DuckDB the streams' SQL runs in (a stream's own runtime replaces source.yaml's, key by key).",
+      "properties": {
+        "<<": {},
+        "memory_limit": {
+          "description": "DuckDB's memory limit, e.g. 512MB, 4GB or 80% (default 1GB).",
+          "pattern": "^[0-9]+(\\.[0-9]+)?\\s*([KkMmGgTt]([Ii]?[Bb])?|%)$",
+          "type": "string"
+        },
+        "threads": {
+          "description": "DuckDB threads for the SQL (default 1).",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "source_runtime": {
+      "additionalProperties": false,
+      "description": "The DuckDB the streams' SQL runs in (a stream's own runtime replaces source.yaml's, key by key).",
+      "properties": {
+        "<<": {},
+        "memory_limit": {
+          "description": "DuckDB's memory limit, e.g. 512MB, 4GB or 80% (default 1GB).",
+          "pattern": "^[0-9]+(\\.[0-9]+)?\\s*([KkMmGgTt]([Ii]?[Bb])?|%)$",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/state"
+        },
+        "threads": {
+          "description": "DuckDB threads for the SQL (default 1).",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "state": {
+      "additionalProperties": false,
+      "description": "Where the runs' bookmarks, history and lease are kept (as a DuckDB job's); without it a run keeps its bookmarks in a file (--state FILE)",
+      "properties": {
+        "apply_migrations": {
+          "default": false,
+          "description": "true: a run or state action creates or upgrades the state tables when it opens them; default false: it fails while a migration is pending (apply them with `state migrate`)",
+          "type": "boolean"
+        },
+        "connection": {
+          "description": "a connection of `connections` whose provider holds state",
+          "type": "string"
+        },
+        "schema": {
+          "default": "streamwright",
+          "description": "the connection's schema of the state tables",
+          "type": "string"
+        },
+        "scope": {
+          "description": "the bookmarks' scope: runs of one scope resume from each other's bookmarks and one runs at a time, e.g. account:{{ config.account_id }}",
+          "type": "string"
+        },
+        "sqlite": {
+          "description": "a SQLite file, relative to the source's folder ({{ config.NAME }} allowed); while it is not there, runs keep their bookmarks as without runtime.state (apply_migrations creates it)",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "step": {
       "additionalProperties": false,
+      "description": "One SQL step: a DuckDB SELECT whose result is a table named after the step.",
       "properties": {
         "<<": {},
         "description": {
@@ -1287,9 +2310,11 @@
     },
     "stream": {
       "additionalProperties": false,
+      "description": "One stream: its requests, partitions, incremental reads, SQL transform and exports.",
       "properties": {
         "<<": {},
         "description": {
+          "description": "What the stream reads.",
           "type": "string"
         },
         "export": {
@@ -1308,16 +2333,19 @@
           "$ref": "#/definitions/incremental"
         },
         "kind": {
+          "description": "Optional in a stream file.",
           "enum": [
             "stream"
           ],
           "type": "string"
         },
         "name": {
+          "description": "The stream's name (a stream file's name is its file name).",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
           "type": "string"
         },
         "on_partition_error": {
+          "description": "A partition that fails: fail the stream, skip it (the run is partial) or warn (left out, with a warning).",
           "enum": [
             "fail",
             "skip",
@@ -1325,6 +2353,7 @@
           ]
         },
         "partitions": {
+          "description": "The stream runs once per partition.",
           "items": {
             "$ref": "#/definitions/partition"
           },
@@ -1333,6 +2362,7 @@
         },
         "policy": {
           "additionalProperties": false,
+          "description": "The stream's retry, rate limit, timeout and on_error (replacing the source's).",
           "properties": {
             "<<": {},
             "on_error": {
@@ -1372,6 +2402,9 @@
           },
           "minItems": 1,
           "type": "array"
+        },
+        "runtime": {
+          "$ref": "#/definitions/runtime"
         },
         "transform": {
           "$ref": "#/definitions/transform"
@@ -1420,11 +2453,24 @@
     "auth": {
       "$ref": "#/definitions/auth"
     },
+    "connections": {
+      "additionalProperties": {
+        "$ref": "#/definitions/connection"
+      },
+      "description": "The databases its lookups query (type database) and its runtime.state lives in.",
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "type": "string"
+      },
+      "type": "object"
+    },
     "description": {
+      "description": "What the source reads.",
       "type": "string"
     },
     "export": {
       "additionalProperties": false,
+      "description": "Defaults of every export of the source.",
       "properties": {
         "<<": {},
         "file_name": {
@@ -1437,6 +2483,7 @@
     },
     "http": {
       "additionalProperties": false,
+      "description": "HTTP defaults of every request: base URL, headers, paginator, records and params encoding.",
       "properties": {
         "<<": {},
         "base_url": {
@@ -1464,9 +2511,20 @@
       "type": "object"
     },
     "kind": {
-      "const": "source"
+      "const": "source",
+      "description": "Always source."
+    },
+    "macros": {
+      "description": "The .sql files of CREATE MACRO statements its steps call by name, relative to the source's folder.",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
     },
     "name": {
+      "description": "The source's name: letters, digits and _, not starting with a digit.",
       "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
       "type": "string"
     },
@@ -1484,12 +2542,19 @@
       },
       "type": "object"
     },
+    "runtime": {
+      "$ref": "#/definitions/source_runtime"
+    },
     "spec": {
       "additionalProperties": false,
+      "description": "The source's inputs: config (values) and secrets (credentials).",
       "properties": {
         "<<": {},
         "config": {
           "$ref": "#/definitions/inputs"
+        },
+        "lookups": {
+          "$ref": "#/definitions/lookups"
         },
         "secrets": {
           "$ref": "#/definitions/inputs"
@@ -1498,11 +2563,16 @@
       "type": "object"
     },
     "streams": {
+      "description": "The streams, inline (a source folder holds them as streams/<name>.yaml).",
       "items": {
         "$ref": "#/definitions/stream"
       },
       "minItems": 1,
       "type": "array"
+    },
+    "timezone": {
+      "description": "The time zone of `today`, relative dates, incremental windows and dates in file paths: an IANA name (default UTC), or {{ config.NAME }} to take it from a config input.",
+      "type": "string"
     },
     "version": {
       "description": "Optional; omitting it means the current format.",

@@ -33,7 +33,7 @@ from streamwright.core.outputs.output import open_output
 from streamwright.core.outputs.warehouse import DuckDBOutput
 from streamwright.core.sdk.testing import page_stream
 
-TODAY = datetime.date.today()
+TODAY = datetime.datetime.now(datetime.UTC).date()
 DAYS = tuple([(TODAY - datetime.timedelta(days=n)).isoformat() for n in (2, 1, 0)])
 ORDERS = """SELECT (record->>'id')::BIGINT AS id, (record->>'day')::DATE AS day,
                    (record->>'amount')::DECIMAL(9, 2) AS amount,

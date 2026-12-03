@@ -36,9 +36,10 @@ from streamwright.core.runtime.apply import ACTION_COLUMN, PartialApplyError, Ro
 from streamwright.core.runtime.connector_types import ConnectorError
 from streamwright.core.runtime.templates import TemplateError, get_path, render
 
-__all__ = ["HttpApplySession", "sends_chunk"]
+__all__ = ["HTTP_STATUS", "HttpApplySession", "sends_chunk"]
 
 _ROWS: Final = "rows"
+HTTP_STATUS: Final = "http_status"           # the error field of a rejected request (its error rules may match it)
 # retries are the output's (its context), not the client's
 _ONE_ATTEMPT: Final = MappingProxyType({"max_attempts": 1})
 _TRANSIENT_FROM: Final = 500
@@ -55,7 +56,8 @@ def _translate(error: Exception) -> ConnectorError | None:
         return None
     status = error.status
     transient = getattr(error, "retryable", status is None or status == 429 or status >= _TRANSIENT_FROM)
-    return ConnectorError(str(error), code=status, retryable=bool(transient))
+    return ConnectorError(str(error), code=status, retryable=bool(transient),
+                          details=None if status is None else {HTTP_STATUS: status})
 
 
 def _payload(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -99,7 +101,7 @@ class HttpApplySession:
             except ConnectorError as exc:
                 if exc.retryable or context.retryable(exc):
                     raise PartialApplyError(str(exc), results, code=exc.code) from None
-                results.append(RowResult.failed(None if exc.code is None else str(exc.code), str(exc)))
+                results.append(RowResult.failed(None if exc.code is None else str(exc.code), str(exc), exc.details))
                 continue
             results.append(RowResult.applied(_result(response, arguments.get("records"))))
         return results

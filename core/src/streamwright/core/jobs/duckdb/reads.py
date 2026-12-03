@@ -25,20 +25,28 @@ replay reads the same files the same way, and every planned Group becomes one `r
 `build_projection`. Rejected files and schema reports are kept for the batch. Without a planning feature, the files
 are read with one `read_*` call (unioned by name).
 
-Paths may be `{{ step.column }}`: the distinct values of that column (pinned). Every path goes through the adapter's
-`locate`, which keeps it inside the connection's roots. Values are always quoted, never spliced.
+Paths may be `{{ step.column }}`: the distinct values of that column (pinned). A written path may hold date windows
+(`{day}` with `days`, `{hour}` with `hours`, `{folder}` with `folders`, `{today}`: streamwright.core.jobs.path_windows),
+rendered in the batch's time zone: a window's path that matches nothing is left out. Another path that matches
+nothing is skipped with a warning (`on_missing: skip`) or fails the read (`error`); without on_missing, a plain read
+fails on it and a planned one leaves it out, as ever. Every path goes through the adapter's `locate`,
+which keeps it inside the connection's roots. Values are always quoted, never spliced.
 """
 
+import logging
 import re
 from types import MappingProxyType
 
 from streamwright.core.io.file_formats import duckdb_option_name
+from streamwright.core.io.listing import folder_names, resolve_prefix
 from streamwright.core.jobs import ingest
+from streamwright.core.jobs.path_windows import expand_paths, has_window
 from streamwright.core.jobs.refs import MOUSTACHE, step_columns_used
 from streamwright.core.sql.quote import quote_ident, quote_literal
 
 __all__ = [
     "build_projection",
+    "catalogs_named",
     "compile_file_read",
     "duckdb_type",
     "empty_projection",
@@ -53,7 +61,10 @@ _FUNCTIONS = MappingProxyType({"parquet": "read_parquet", "csv": "read_csv", "ts
 _TYPES = MappingProxyType({"string": "VARCHAR", "int": "INTEGER", "bigint": "BIGINT", "long": "BIGINT",
                            "double": "DOUBLE", "float": "FLOAT", "boolean": "BOOLEAN", "date": "DATE",
                            "timestamp": "TIMESTAMP"})
+LOG = logging.getLogger("streamwright.duckdb")
 _OPTION_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# a connection's name used as a catalog: name.schema.table, "name".table, or <extension>_query('name', ...)
+_CATALOG = "(?<![\\w.$\"]){0}\\s*\\.|\"{0}\"\\s*\\.|_query\\s*\\(\\s*'{0}'"
 _FILENAME = "filename"
 _ORDINALITY = "ordinality"
 
@@ -95,6 +106,19 @@ def relation_parts(catalog, table, default_schema="main"):
 def quote_relation(catalog, table, default_schema="main"):
     """The quoted catalog.schema.table of `table` (see relation_parts)."""
     return ".".join(quote_ident(part) for part in relation_parts(catalog, table, default_schema))
+
+
+def catalogs_named(job, adapters):
+    """
+    The database connections (those a `read: table` step can read) whose name a step's or an output's SQL uses as a
+    catalog: `wh.main.orders`, `"wh".orders`, `postgres_query('app_db', '...')`. They are attached like the ones a
+    step names. A table alias of the same name only attaches a connection the job declares anyway.
+    """
+    sql = "\n".join(item["sql"] for section in ("steps", "outputs") for item in job.get(section) or ()
+                    if isinstance(item, dict) and isinstance(item.get("sql"), str))
+    return {name for name, connection in (job.get("connections") or {}).items()
+            if "table" in getattr(adapters.get((connection or {}).get("provider")), "reads", {})
+            and re.search(_CATALOG.format(re.escape(name)), sql, re.IGNORECASE)}
 
 
 def read_call(fmt, files, options):
@@ -178,14 +202,49 @@ def empty_projection(step, row_index):
 
 def _paths(context, step, locate):
     path = step["path"]
-    used = step_columns_used(path)
+    used = step_columns_used(path) if isinstance(path, str) else []
     if used:
         if len(used) != 1 or MOUSTACHE.fullmatch(path.strip()) is None:
             raise ingest.IngestError("a dynamic path is exactly one {{ step.column }} reference")
-        values = [v for v in context.values(*used[0]) if v is not None]
-    else:
-        values = [path]
-    return [locate(str(value)) for value in values]
+        if has_window(step):
+            raise ingest.IngestError("a {{ step.column }} path takes no date window (days, hours, folders)")
+        return [locate(str(value)) for value in context.values(*used[0]) if value is not None]
+    paths = [path] if isinstance(path, str) else [str(item) for item in path]
+    if not has_window(step) and step.get("on_missing") is None:
+        return [locate(item) for item in paths]       # as ever: a plain read fails on it, a planned one skips it
+    return _windowed(context, step, paths, locate)
+
+
+def _windowed(context, step, paths, locate):
+    """
+    The locations of a read's paths with their date windows expanded (the {folder}s picked once, pinned). A window's
+    path that matches nothing is left out; another one is left out with a warning (`on_missing: skip`), fails the read
+    (`on_missing: error`) or, without on_missing, goes on as ever.
+    """
+    key = "folders:%s" % step["name"]
+    chosen = dict(context.pinned.get(key) or {})
+    def globbed(pattern):
+        return [row[0] for row in context.session.con.execute("SELECT file FROM glob(?)", [pattern]).fetchall()]
+
+    windows = expand_paths(paths, step, batch_ts=context.batch.batch_ts, timezone=context.batch.timezone,
+                           list_folders=lambda prefix: folder_names(resolve_prefix(locate, prefix), globbed),
+                           chosen=chosen)
+    if chosen:
+        context.pinned[key] = chosen
+    found = []
+    for window in windows:
+        location = locate(window.path)
+        if context.session.con.execute("SELECT 1 FROM glob(?) LIMIT 1", [location]).fetchall():
+            found.append(location)
+        elif window.window is not None:
+            LOG.info("step %s: no file for %s (%s)", step["name"], window.window, window.path)
+        elif step.get("on_missing") == "skip":
+            LOG.warning("step %s: no file matches %r; skipping it (on_missing: skip)", step["name"], window.path)
+        elif step.get("on_missing") == "error":
+            raise ingest.IngestError("no file matches %r (on_missing: error)" % window.path)
+        else:
+            found.append(location)
+    return found
 
 
 def _needs_plan(step):

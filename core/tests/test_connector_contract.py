@@ -100,6 +100,16 @@ def test_definitions_are_frozen_and_checked_when_built():
                             loggers=("vendor sdk",))
     assert ConnectorDefinition("sample", "Sample", "test", connection=(), operations=(), adapters={},
                                loggers="vendor.sdk").loggers == ("vendor.sdk",)
+    with pytest.raises(DefinitionError, match="error_fields are field names"):
+        ConnectorDefinition("sample", "Sample", "test", connection=(), operations=(), adapters={},
+                            error_fields=("code",))                 # the row's code is not a field of its details
+    with pytest.raises(DefinitionError, match=r"error_rules\[0\]: match.subcode: not a field of the error"):
+        ConnectorDefinition("sample", "Sample", "test", connection=(), operations=(), adapters={},
+                            error_rules=({"tag": "t", "match": {"subcode": 1}, "then": "fail"},))
+    ruled = ConnectorDefinition("sample", "Sample", "test", connection=(), operations=(), adapters={},
+                                error_fields=("subcode",),
+                                error_rules=({"tag": "t", "match": {"subcode": 1}, "then": "fail"},))
+    assert ruled.describe()["error_fields"] == ["subcode"] and ruled.describe()["error_rules"][0]["tag"] == "t"
     with pytest.raises(AttributeError):
         SAMPLE.name = "other"
     with pytest.raises(TypeError):

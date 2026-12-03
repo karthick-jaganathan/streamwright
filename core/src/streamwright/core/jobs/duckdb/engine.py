@@ -27,51 +27,50 @@ error, a log line of this engine or the state store: they are redacted.
 """
 
 import logging
-import os
 from collections.abc import Mapping
 
 from streamwright.core.config.inputs import secrets_from_env
 from streamwright.core.jobs import validate as job_validation
 from streamwright.core.jobs.apply.delivery import Applier, apply_calls
+from streamwright.core.jobs.call_cache import call_caches
 from streamwright.core.jobs.duckdb.executor import DuckDBExecutor
 from streamwright.core.jobs.duckdb.loading import discover_adapters, load_adapters
-from streamwright.core.jobs.duckdb.results import RunResult, apply_counts, combine_passes
+from streamwright.core.jobs.duckdb.reads import catalogs_named
+from streamwright.core.jobs.duckdb.responses import DeliveredResponses
+from streamwright.core.jobs.duckdb.results import RunResult, combine_passes, pass_result
 from streamwright.core.jobs.duckdb.rules import DuckDBRules
+from streamwright.core.jobs.duckdb.run_record import recorded_run
 from streamwright.core.jobs.duckdb.session import Session
+from streamwright.core.jobs.duckdb.state_connections import open_job_state, open_run_store
 from streamwright.core.jobs.duckdb.steps import message_kind
 from streamwright.core.jobs.grammar import to_internal
 from streamwright.core.jobs.inputs import InputError, declared_inputs, effective_config, secret_values
-from streamwright.core.jobs.locking import applies_migrations, lock_plan, resolve_failed_job_policy
+from streamwright.core.jobs.lease_levels import LeaseLevels, store_inputs
+from streamwright.core.jobs.locking import applies_migrations, lock_plan, resolve_failed_job_policy, resolve_job_keys
 from streamwright.core.jobs.log_labels import job_log_context
 from streamwright.core.jobs.lookups import Lookups, has_lookups
-from streamwright.core.jobs.lookups.passes import run_passes
+from streamwright.core.jobs.lookups.passes import ItemBusyError, run_passes
+from streamwright.core.jobs.lookups.work import translate_work
 from streamwright.core.jobs.manifest import load_job, manifest_directory
 from streamwright.core.jobs.payload import run_payload
 from streamwright.core.jobs.plan import build_plan
 from streamwright.core.jobs.refs import resolve
+from streamwright.core.jobs.run_leases import RunLeases
+from streamwright.core.jobs.run_logs import RunLog, opened
+from streamwright.core.jobs.run_names import run_owner
 from streamwright.core.jobs.runner import DEFAULT_MAX_MESSAGES, BrokerCall, Runner
 from streamwright.core.jobs.schema import json_schema as generate_schema
-from streamwright.core.jobs.state import DEFAULT_SCHEMA, open_sqlite, open_store
-from streamwright.core.jobs.state.target import describe_connection
-from streamwright.core.jobs.types import written_files
+from streamwright.core.jobs.types import BUSY_EXIT
+from streamwright.core.net.policies import shared_limiters
+from streamwright.core.runtime.logs import fields
 from streamwright.core.runtime.logs.context import log_context, new_request_id
 from streamwright.core.runtime.logs.sql import sql_values
 from streamwright.core.runtime.redact import Redactor
 
-__all__ = [
-    "JobInvalidError",
-    "RunResult",
-    "duckdb_rules",
-    "json_schema",
-    "open_job_state",
-    "redactor",
-    "run_job",
-    "validate_job",
-    "validate_job_text",
-]
+__all__ = ["JobInvalidError", "RunResult", "duckdb_rules", "json_schema", "open_job_state", "redactor", "run_job",
+           "validate_job", "validate_job_text"]
 
 LOG = logging.getLogger("streamwright.duckdb")
-_EPHEMERAL_STATE = "__streamwright_state"
 
 
 class JobInvalidError(Exception):
@@ -144,9 +143,10 @@ class _RedactFilter(logging.Filter):
         return True
 
 
-def _used(job):
-    """The connections a step, an output or the state store uses (only those are set up)."""
-    return {s["connection"] for s in job.get("steps") or () if s.get("connection")} | _writable(job)
+def _used(job, adapters):
+    """The connections steps, outputs and the state store use, or a SQL names as a catalog: only these are set up."""
+    return ({s["connection"] for s in job.get("steps") or () if s.get("connection")} | _writable(job)
+            | catalogs_named(job, adapters))
 
 
 def _writable(job):
@@ -157,28 +157,11 @@ def _writable(job):
     return names
 
 
-def open_job_state(job, session, adapters, base_dir):
-    """The job's StateStore: runtime.state.sqlite, runtime.state.connection, or an in-memory store."""
-    state = (job.get("runtime") or {}).get("state") or {}
-    if state.get("sqlite"):
-        path = state["sqlite"]
-        return open_sqlite(path if os.path.isabs(path) or base_dir is None else os.path.join(base_dir, path))
-    if state.get("connection"):
-        name = state["connection"]
-        connection = job["connections"][name]
-        schema = state.get("schema", DEFAULT_SCHEMA)
-        store = adapters[connection["provider"]].open_state(session, name, connection, schema)
-        store.target = describe_connection(name, connection["provider"], connection, schema)
-        return store
-    session.attach(_EPHEMERAL_STATE, ":memory:")
-    return open_store(session.connection_factory(), "duckdb", DEFAULT_SCHEMA, catalog=_EPHEMERAL_STATE,
-                      target="duckdb in memory (no runtime.state)")
-
-
 def _load(job, overlays):
+    """(the job as written, its folder)."""
     if isinstance(job, Mapping):
         return dict(job), None
-    return load_job(job, overlays=overlays), manifest_directory(job)
+    return load_job(job, overlays=overlays, written=True), manifest_directory(job)
 
 
 def run_job(job, *, config=None, secrets=None, overlays=(), allowed_connectors=None, dry_run=False, environ=None,
@@ -186,7 +169,7 @@ def run_job(job, *, config=None, secrets=None, overlays=(), allowed_connectors=N
             job_key=None, mode="once", interval=10.0, max_messages=DEFAULT_MAX_MESSAGES,
             apply_state_migrations=False, failed_job_policy=None, max_job_attempts=None, allow_lookup_exec=False,
             fan_out_concurrency=None, fan_out_on_failure=None, input_source=None, request_id=None, input_rows=None,
-            log_row_values=True):
+            log_row_values=True, run_id=None, run_logs=None):
     """
     Runs a DuckDBJob (a mapping or a path) once: unfinished batches are resumed first (`resume_only`: and nothing
     else). `config`/`secrets` are provided values (spec definitions apply; secrets also come from
@@ -200,10 +183,13 @@ def run_job(job, *, config=None, secrets=None, overlays=(), allowed_connectors=N
     runtime.fan_out runs the job once per item (`fan_out_concurrency`, `fan_out_on_failure` override it), and the
     result then has one `passes` entry per item. `input_source`: the input payload of a job with spec.input (a path,
     or "-" for stdin), read and checked before anything runs; or `input_rows`, the rows themselves. `request_id` names
-    the run in every log line and its batches' metadata (default: a new one). `log_row_values` False (serve): a step's
-    `log:` logs its number of rows, not their values. Raises JobInvalidError before anything runs; returns a RunResult.
+    the run in every log line and its batches' metadata (default: a new one); `run_id` names it in file names
+    ({run_id}; default: the request id). `log_row_values` False (serve): a step's `log:` logs its number of rows, not
+    their values. `run_logs` (RunLogSettings; None: STREAMWRIGHT_LOG_DIR's; False: none): the run's own log file
+    (jobs.run_logs). Raises JobInvalidError before anything runs (recorded as a failed run); returns a RunResult.
     """
-    raw, found_dir = _load(job, list(overlays))
+    written, found_dir = _load(job, list(overlays))
+    raw = translate_work(written)
     redact = Redactor()
     log_filter = _RedactFilter(redact)
     LOG.addFilter(log_filter)
@@ -212,18 +198,28 @@ def run_job(job, *, config=None, secrets=None, overlays=(), allowed_connectors=N
                "state_lock_timeout": state_lock_timeout, "job_key": job_key, "mode": mode, "interval": interval,
                "max_messages": max_messages, "apply_state_migrations": apply_state_migrations,
                "log_row_values": log_row_values, "failed_job_policy": failed_job_policy,
-               "max_job_attempts": max_job_attempts,
+               "max_job_attempts": max_job_attempts, "run_id": run_id, "leases": None,
                "input_payload": run_payload(raw, input_source, needed=not resume_only, rows=input_rows)}
+    request_id = request_id or new_request_id()
+    owner = run_owner(request_id)                 # the run holds every pass's leases
+    options["run_log"] = run_log = RunLog.for_job(raw, request_id, run_logs, environ, redact=redact, dry_run=dry_run)
     try:
-        with log_context(request_id=request_id or new_request_id()), sql_values(log_row_values):
-            if not has_lookups(raw):
+        with log_context(request_id=request_id), sql_values(log_row_values), shared_limiters(), call_caches(), \
+                recorded_run(raw, request_id, inputs=(config, secrets, environ, options["base_dir"]), redact=redact,
+                             invalid=(JobInvalidError,), enabled=not dry_run, owner=owner, run_log=run_log) as run:
+            options["leases"] = RunLeases(owner, redact=redact)
+            if not has_lookups(raw) and not ((raw.get("runtime") or {}).get("state") or {}).get("lease"):
                 secret_map = secret_values(raw, secrets, environ)
                 for value in secret_map.values():
                     _mask(redact, value)
                 with job_log_context(raw, config):
-                    return _run(raw, config=config, secret_map=secret_map, **options)
-            return _run_lookups(raw, config, secrets, environ, options, allow_exec=allow_lookup_exec,
-                                fan_out=(fan_out_concurrency, fan_out_on_failure))
+                    run.result = _run(raw, config=config, secret_map=secret_map, **options)
+                    return run.result
+            with job_log_context(raw, config):    # the run's own lines (its lookups, its items): the passes rebind
+                run.result = _run_lookups(raw, config, secrets, environ, options, allow_exec=allow_lookup_exec,
+                                          fan_out=(fan_out_concurrency, fan_out_on_failure), record=run,
+                                          written=written)
+            return run.result
     except (JobInvalidError, InputError):
         raise
     except Exception as exc:
@@ -236,46 +232,86 @@ def run_job(job, *, config=None, secrets=None, overlays=(), allowed_connectors=N
             redacted = RuntimeError(text)
         raise redacted from None                  # the unredacted error must not appear as the context
     finally:
+        if options["leases"] is not None:
+            options["leases"].close()
+        if run_log is not None:                   # (recorded_run closed it, unless the run never got there)
+            run_log.close()
         LOG.removeFilter(log_filter)
 
 
-def _run_lookups(raw, config, secrets, environ, options, *, allow_exec, fan_out):
-    """A run whose inputs come from spec.lookups: once, or once per runtime.fan_out item (a RunResult per pass)."""
+def _run_lookups(raw, config, secrets, environ, options, *, allow_exec, fan_out, record, written=None):
+    """
+    A run whose inputs come from spec.lookups, or that takes runtime.state.lease at its level (lease_levels): once, or
+    once per runtime.fan_out item (a RunResult per pass). `record`: the recorded run (it records into the run's store);
+    `written`: the job as written, validated first (its problems told where the manifest has them).
+    """
     declared = declared_inputs(raw, "secrets")
-    if options["dry_run"]:                        # connects to nothing: the lookups do not run
-        bound = {s: {n for n, d in declared_inputs(raw, s).items() if (d or {}).get("lookup")}
-                 for s in ("config", "secrets")}
-        config = {**dict.fromkeys(bound["config"], "<lookup>"), **(config or {})}
-        secrets = {**dict.fromkeys(bound["secrets"], "<lookup>"), **(secrets or {})}
-        return _run(raw, config=config, secret_map=secret_values(raw, secrets, environ), **options)
-    report = job_validation.validate_job(raw, lambda found: duckdb_rules(
-        found, options["allowed_connectors"]), config=config, strict=options["strict"])
+    report = job_validation.validate_job(raw if written is None else written, lambda found: duckdb_rules(
+        found, options["allowed_connectors"]), config=config, strict=options["strict"], base_dir=options["base_dir"])
     if report.run_problems:
         raise JobInvalidError(report.run_problems)
+    if options["dry_run"]:                        # connects to nothing: the lookups do not run
+        bound = {name for name, found in declared_inputs(raw, "secrets").items() if (found or {}).get("lookup")}
+        dry, config = job_validation.dry_run_inputs(raw, config)
+        secrets = {**dict.fromkeys(bound, "<lookup>"), **(secrets or {})}
+        return _run(dry, config=config, secret_map=secret_values(raw, secrets, environ), **options)
     explicit = {**secrets_from_env(list(declared), environ), **(secrets or {})}
     lookups = Lookups(raw, config, explicit, allow_exec=allow_exec, enrol=lambda value: _mask(options["redact"], value),
-                      base_dir=options["base_dir"])
+                      base_dir=options["base_dir"], redact=options["redact"], row_values=options["log_row_values"])
 
-    def run_one(label, pass_config, pass_secrets):
+    def run_one(label, pass_config, pass_secrets, resume_only=False):
         secret_map = secret_values(raw, pass_secrets, environ)
         for value in secret_map.values():
             _mask(options["redact"], value)
         with job_log_context(raw, pass_config):
-            result = _run(raw, config=pass_config, secret_map=secret_map, **options)
+            result = _run(raw, config=pass_config, secret_map=secret_map,
+                          **dict(options, resume_only=options["resume_only"] or resume_only))
         return result.exit_code, result
 
-    concurrency = fan_out[0]
     shared = sorted(name for name, c in (raw.get("connections") or {}).items()
                     if isinstance(c, dict) and c.get("provider") == "duckdb"
                     and c.get("path") not in (None, ":memory:"))
-    if lookups.fan_out and shared and int(concurrency or lookups.fan_out["concurrency"]) > 1:
+    serial = bool(shared) and max([int(fan_out[0] or 1), *(int(level["concurrency"]) for level in lookups.levels)]) > 1
+    if lookups.levels and serial:
         LOG.warning("fan_out: the passes share the DuckDB database of connection(s) %s: they run one at a time",
                     ", ".join(shared))
-        concurrency = 1
-    outcomes = run_passes(lookups, run_one, concurrency=concurrency, on_failure=fan_out[1])
-    if lookups.fan_out is None:
-        return outcomes[0].result
-    return combine_passes(raw["name"], outcomes, lookups.fan_out, options["redact"])
+    def resume(found, keys):                      # an unfinished job under a lease no pass touched
+        code, result = run_one(None, found, keys, True)
+        return code, result, result.error
+
+    levels = LeaseLevels(raw, lookups, options["leases"], lambda: _run_store(raw, lookups, options), resume=resume,
+                         policy=options["state_lock_policy"], timeout=options["state_lock_timeout"],
+                         failed_job_policy=options["failed_job_policy"])
+    record.store, outcomes = levels.store, []
+    opened(options["run_log"], levels.store)
+    try:
+        with levels.hold((), outcomes):
+            outcomes.extend(run_passes(lookups, run_one, concurrency=fan_out[0], on_failure=fan_out[1], serial=serial,
+                                       leases=levels))
+    except ItemBusyError as exc:
+        LOG.warning("the run is busy: %s", exc, extra=fields(event="run_busy"))
+        return RunResult(BUSY_EXIT, raw["name"], "", error=options["redact"](str(exc)), lease_held=True)
+    result = outcomes[0].result if not lookups.levels else combine_passes(
+        raw["name"], outcomes, lookups.levels, options["redact"], busy_stops=levels.policy != "prune")
+    result.batches.extend(batch for found in levels.resumed if found.result for batch in found.result.batches)
+    result.exit_code, result.error = levels.merged_exit(result.exit_code, result.error)
+    result.lease_held = result.exit_code == BUSY_EXIT
+    if record.store is None:                      # its history goes where its credentials (lookups) lead
+        try:
+            record.store = _run_store(raw, lookups, options)
+        except Exception:  # its lookup failed, say: the record opens the store itself, or says why it cannot
+            record.store = None
+    return result
+
+
+def _run_store(raw, lookups, options):
+    """The run's own state store, opened with the run's inputs (lookups give too): None in memory or in DuckDB."""
+    state = (raw.get("runtime") or {}).get("state") or {}
+    node = [state.get("sqlite"), (raw.get("connections") or {}).get(state.get("connection") or "")]
+    store = open_run_store(raw, store_inputs(lookups, node), options["base_dir"])
+    if store is not None:
+        store.prepare(migrate=applies_migrations(raw, options["apply_state_migrations"]))
+    return store
 
 
 def _broker_calls(job, rules):
@@ -301,9 +337,9 @@ def _broker_calls(job, rules):
 def _run(raw, *, config, secret_map, allowed_connectors, dry_run, base_dir, redact, resume_only, strict,
          state_lock_policy=None, state_lock_timeout=None, job_key=None, mode="once", interval=10.0,
          max_messages=DEFAULT_MAX_MESSAGES, apply_state_migrations=False, failed_job_policy=None,
-         max_job_attempts=None, input_payload=None, log_row_values=True):
+         max_job_attempts=None, input_payload=None, log_row_values=True, run_id=None, leases=None, run_log=None):
     report = job_validation.validate_job(raw, lambda found: duckdb_rules(found, allowed_connectors), config=config,
-                                         strict=strict)
+                                         strict=strict, picks=False, base_dir=base_dir)     # the pass's own values
     if report.run_problems:
         raise JobInvalidError(report.run_problems)
     raw = to_internal(raw)                        # the engine reads the internal shape (jobs.grammar)
@@ -328,15 +364,16 @@ def _run(raw, *, config, secret_map, allowed_connectors, dry_run, base_dir, reda
     if dry_run:
         return RunResult(0, job["name"], plan.describe())
 
-    session = Session(job.get("runtime"), writable=_writable(job), base_dir=base_dir)
+    session = Session(job.get("runtime"), writable=_writable(job), base_dir=base_dir, macros=job.get("macros"))
     try:
-        for name in sorted(_used(job)):
+        for name in sorted(_used(job, rules.adapters)):
             connection = job["connections"][name]
             adapter = rules.adapters.get(connection["provider"])
             if adapter is not None:
                 adapter.configure(session, name, connection)
         store = open_job_state(job, session, rules.adapters, base_dir)
         store.prepare(migrate=applies_migrations(job, apply_state_migrations))
+        opened(run_log, store)
         signatures = store.get_schema_signatures(job["name"])
 
         def prepare(inputs):
@@ -345,20 +382,25 @@ def _run(raw, *, config, secret_map, allowed_connectors, dry_run, base_dir, reda
             pinned_job, problems = resolve(raw, pinned, secret_map)
             if problems:
                 raise JobInvalidError(problems)
+            delivered.job = pinned_job
             return DuckDBExecutor(pinned_job, build_plan(pinned_job, rules.dependencies_of), session, rules.adapters,
                                   secrets=secret_map, allowed_connectors=allowed_connectors, base_dir=base_dir,
                                   previous_signatures=signatures, declared_connections=raw["connections"],
                                   config=pinned, apply_outputs=applier.calls, payload=input_payload, redact=redact,
-                                  log_row_values=log_row_values)
+                                  log_row_values=log_row_values, state=store)
 
         consumer, publishers, brokers = _broker_calls(job, rules)
-        applier = Applier(apply_calls(job, raw["connections"], rules.connectors), config=values, secrets=secret_map,
-                          redact=redact, log_row_values=log_row_values)
+        calls = apply_calls(job, raw["connections"], rules.connectors)
+        delivered = DeliveredResponses(session, job, rules.adapters, calls, redact, state=store)
+        applier = Applier(calls, config=values, secrets=secret_map, redact=redact, log_row_values=log_row_values,
+                          on_results=delivered.delivered if delivered.outputs else None)
         try:
             runner = Runner(job["name"], store, None, consumer, publishers, redact=redact,
                             lease_seconds=state.get("ttl_seconds", 300), engine_metadata={"engine": "duckdb"},
                             scope=lock.scope, lock=lock, prepare=prepare, failed_jobs=failed_jobs, applier=applier,
-                            input_payload=input_payload)
+                            input_payload=input_payload, run_id=run_id, timezone=session.timezone, leases=leases,
+                            job_keys=resolve_job_keys(job),
+                            after_relay=delivered.relayed if delivered.outputs else None)
             code = runner.run(mode=mode, interval=interval, max_messages=0 if resume_only else max_messages,
                               job_key=job_key if job_key is not None else state.get("job_key"))
         finally:
@@ -366,18 +408,7 @@ def _run(raw, *, config, secret_map, allowed_connectors, dry_run, base_dir, reda
             for broker in brokers:
                 if callable(getattr(broker, "close", None)):
                     broker.close()
-        outputs, rejected = apply_counts(applier.counts)
-        locations = {}
-        skipped = set()
-        for batch_id in runner.processed:            # (drain, follow: many batches; their rows add up)
-            for name, receipt in store.get_receipts(job["name"], batch_id).items():
-                rows = receipt.get("rows")
-                outputs[name] = None if rows is None or outputs.get(name, 0) is None else outputs.get(name, 0) + rows
-                locations.setdefault(name, []).extend(written_files(receipt) or [receipt.get("destination")])
-                if receipt.get("already_committed"):
-                    skipped.add(name)
-        return RunResult(code, job["name"], plan.describe(), list(runner.processed), outputs, skipped, runner.error,
-                         locations, runner.skipped, lease_held=runner.lease_held, rejected=rejected,
-                         apply_outputs=set(applier.calls))
+        return pass_result(code, job["name"], plan, runner, store, applier=applier, adapters=rules.adapters,
+                           delivered=delivered, redact=redact, own=runner.own if run_id else None)
     finally:
         session.close()
