@@ -17,6 +17,7 @@
 
 """The HTTP API of `streamwright serve` and the security suite of plan §8 (the API's part)."""
 
+import datetime
 import json
 import logging
 import threading
@@ -26,8 +27,10 @@ import pytest
 
 testclient = pytest.importorskip("starlette.testclient")
 app = pytest.importorskip("streamwright.core.serve.app")
-auth = pytest.importorskip("streamwright.core.serve.auth")
+auth = pytest.importorskip("streamwright.core.http_service.auth")
 to_thread = pytest.importorskip("anyio.to_thread")
+RequestError = pytest.importorskip("streamwright.core.http_service.errors").RequestError
+ServiceError = pytest.importorskip("streamwright.core.serve.config").ServiceError
 
 DAY = "2026-11-16"
 KEY, OTHER_KEY = "sk-test-crm-0123456789", "sk-test-ops-0123456789"
@@ -299,6 +302,137 @@ def test_secrets_and_rows_leave_no_trace(feed, caplog):
     stored = service.store.get_request(run_id)
     assert stored["status"] == "succeeded" and stored["payload"] is None
     assert not any("secret-gclid" in record.getMessage() for record in caplog.records)
+
+
+def test_a_response_output_returns_its_rows_to_the_caller_and_never_to_the_log(feed, caplog):
+    job = feed.job()
+    job["connections"]["caller"] = {"provider": "response"}
+    job["outputs"].append({"name": "lines", "connection": "caller", "sql": "SELECT id, amount FROM rows ORDER BY id"})
+    feed.write_job(job)
+    service = feed.service()
+    client = testclient.TestClient(app.create_app(service))
+    feed.write_feed("t1", "1001", rows=((1, 10), (2, 4242)))
+    run_id = _queued(client, {"set": {"client_id": "1001", "feed_date": DAY}})
+    with caplog.at_level(logging.DEBUG):
+        feed.worker(service).run_one()
+    result = client.get("/v1/runs/%s" % run_id, headers=_headers()).json()["result"]
+    assert result["responses"] == {"lines": {"rows": [{"id": 1, "amount": 10}, {"id": 2, "amount": 4242}],
+                                             "total": 2, "complete": True, "truncated": False}}
+    assert {"name": "lines", "rows": 2, "already_committed": False} in result["outputs"]
+    assert not any("4242" in record.getMessage() for record in caplog.records)
+
+
+def _export(feed, **downloads):
+    job = feed.job()
+    job["outputs"][0]["file_name"] = "{run_id}.csv"
+    feed.write_job(job)
+    entry = {"manifest": "job.yaml", "principals": ["crm", "ops"], "set": {"tenant_id": {"from_claim": "tenant"}},
+             "server_options": {"apply_state_migrations": True}, "downloads": {"outputs": ["totals"], **downloads}}
+    service = feed.service({"client_feed": entry})
+    feed.write_feed("t1", "1001")
+    client = testclient.TestClient(app.create_app(service))
+    queued = _run(client, {"set": {"client_id": "1001", "feed_date": DAY}, "options": {"async": True}})
+    assert queued.status_code == 202 and queued.headers["Retry-After"] == "2"
+    run_id = queued.json()["run_id"]
+    feed.worker(service).run_one()
+    return client, service, run_id
+
+
+def test_a_download_output_is_streamed_to_its_caller_only_while_it_is_offered(feed):
+    client, service, run_id = _export(feed)
+    shown = client.get("/v1/runs/%s" % run_id, headers=_headers()).json()["result"]["downloads"]
+    name = "%s.csv" % run_id
+    assert shown == {"totals": {"format": "csv", "compression": None, "rows": 1, "files": [
+        {"name": name, "bytes": 23, "url": "/v1/runs/%s/downloads/totals/0" % run_id}]}}
+    response = client.get(shown["totals"]["files"][0]["url"], headers=_headers())
+    assert response.status_code == 200 and response.text == "tenant,n,total\nt1,2,30\n"
+    assert response.headers["content-type"].startswith("text/csv")
+    assert response.headers["content-disposition"] == "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (name, name)
+    assert app._attachment('q"1 é.csv') == "attachment; filename=\"q_1 _.csv\"; filename*=UTF-8''q%221%20%C3%A9.csv"
+    assert client.get("/v1/runs/%s/downloads/totals/0" % run_id, headers=_headers(OTHER_KEY)).status_code == 404
+    for part in ("1", "\u00b2", "-0"):                       # out of range, a superscript two, not a number
+        assert client.get("/v1/runs/%s/downloads/totals/%s" % (run_id, part), headers=_headers()).status_code == 404
+    later = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=2)
+    with pytest.raises(RequestError) as raised:
+        service.download(run_id, "totals", "0", auth.Principal("key", "crm"), now=later)
+    assert raised.value.status == 410
+    assert service.show(service.store.get_request(run_id), now=later)["result"]["downloads"]["totals"] == {
+        "format": "csv", "compression": None, "rows": 1, "expired": True, "files": [{"name": name, "bytes": 23}]}
+    failed = dict(service.store.get_request(run_id), status="failed")
+    assert "downloads" not in service.show(failed)["result"]                 # a failed run offers no file
+    (feed.folder / "out" / "t1" / "1001" / name).unlink()
+    gone = client.get("/v1/runs/%s/downloads/totals/0" % run_id, headers=_headers())
+    assert gone.status_code == 410 and gone.json()["code"] == "download-gone"
+
+
+def test_a_download_is_its_location_or_a_signed_url_by_serve_yaml(feed, monkeypatch):
+    client, _, run_id = _export(feed, via="location")
+    files = client.get("/v1/runs/%s" % run_id, headers=_headers()).json()["result"]["downloads"]["totals"]["files"]
+    assert files[0]["location"] == str(feed.folder / "out" / "t1" / "1001" / ("%s.csv" % run_id))
+    assert client.get("/v1/runs/%s/downloads/totals/0" % run_id, headers=_headers()).status_code == 404
+
+
+def test_response_rows_expire_after_their_ttl(feed):
+    job = feed.job()
+    job["connections"]["caller"] = {"provider": "response"}
+    job["outputs"].append({"name": "lines", "connection": "caller", "sql": "SELECT id FROM rows ORDER BY id"})
+    feed.write_job(job)
+    service = feed.service(response={"ttl": "1h"})
+    client = testclient.TestClient(app.create_app(service))
+    feed.write_feed("t1", "1001")
+    run_id = _queued(client, {"set": {"client_id": "1001", "feed_date": DAY}})
+    worker = feed.worker(service)
+    worker.run_one()
+    assert worker.expire_responses() == 0                                 # within its ttl
+    later = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=2)
+    assert service.show(service.store.get_request(run_id), now=later)["result"]["responses"]["lines"]["expired"]
+    worker._expired_at = None
+    assert worker.expire_responses(now=later) == 1                        # cleared in the queue
+    stored = service.store.get_request(run_id)["result"]["responses"]["lines"]
+    assert stored == {"rows": [], "total": 2, "complete": True, "truncated": False, "expired": True}
+    status = client.get("/v1/jobs/client_feed/status", headers=_headers()).json()["runs"][0]
+    assert status["result"]["responses"]["lines"] == {"total": 2, "complete": True, "truncated": False,
+                                                      "expired": True}          # a list of runs: never rows
+
+
+def test_browsers_of_the_listed_origins_may_call_the_api(feed):
+    service = feed.service(cors={"origins": ["https://ui.example.com"]})
+    client = testclient.TestClient(app.create_app(service))
+    preflight = client.options("/v1/jobs/client_feed/runs", headers={
+        "Origin": "https://ui.example.com", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type,idempotency-key"})
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == "https://ui.example.com"
+    listed = client.get("/v1/jobs", headers=_headers(Origin="https://ui.example.com"))
+    assert listed.headers["access-control-allow-origin"] == "https://ui.example.com"
+    assert "Location" in listed.headers["access-control-expose-headers"]
+    other = client.options("/v1/jobs", headers={"Origin": "https://evil.example.com",
+                                                "Access-Control-Request-Method": "GET"})
+    assert other.status_code == 400 and "access-control-allow-origin" not in other.headers
+    with pytest.raises(ServiceError, match=r"cors\.origins"):
+        feed.service(cors={"origins": ["*"]})
+
+
+def test_the_api_describes_each_jobs_responses_and_downloads_by_network(feed):
+    job = feed.job()
+    job["description"] = "Totals of a client's feed"
+    job["outputs"][0]["file_name"] = "{run_id}.csv"
+    job["connections"]["caller"] = {"provider": "response"}
+    job["outputs"].append({"name": "lines", "connection": "caller", "step": "rows", "description": "the feed's rows",
+                           "max_rows": 50})
+    feed.write_job(job)
+    entry = {"manifest": "job.yaml", "principals": ["crm"], "set": {"tenant_id": {"from_claim": "tenant"}},
+             "downloads": {"outputs": ["totals"]}}
+    client = testclient.TestClient(app.create_app(feed.service({"acme.feeds.totals": entry})))
+    described = client.get("/v1/jobs", headers=_headers()).json()["jobs"][0]
+    assert described["description"] == "Totals of a client's feed"
+    assert described["responses"] == [{"name": "lines", "description": "the feed's rows", "max_rows": 50}]
+    assert described["downloads"] == [{"name": "totals", "format": "csv", "via": "stream"}]
+    document = client.get("/openapi.json", headers=_headers()).json()
+    run = document["paths"]["/v1/jobs/acme.feeds.totals/runs"]["post"]
+    assert run["tags"] == ["acme"] and "lines: the feed's rows" in run["description"]
+    assert "totals (csv)" in run["description"]
+    assert "/v1/runs/{run_id}/downloads/{output}/{part}" in document["paths"]
 
 
 def test_health_readiness_and_openapi(api):

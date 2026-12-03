@@ -30,7 +30,7 @@ from streamwright.core.config.loader import SourceFilesError, find_source, load_
 from streamwright.core.runtime.components import register, unregister
 from streamwright.core.sdk.contract import ConnectorDefinition, Operation
 from streamwright.core.sdk.operations import http
-from streamwright.core.validation import Issue, schema
+from streamwright.core.validation import Issue, job_parts, schema
 from streamwright.core.validation.engine import (
     ERROR,
     NON_STRICT_CODES,
@@ -253,6 +253,89 @@ def test_base_document_is_valid():
     assert check() == []
 
 
+def test_runtime_sets_the_threads_and_memory_of_the_sql_in_source_yaml_and_in_a_stream():
+    def configured(doc):
+        doc["runtime"] = {"threads": 2, "memory_limit": "512MB"}
+        stream(doc)["runtime"] = {"memory_limit": "1.5GB"}
+
+    def wrong(doc):
+        doc["runtime"] = {"threads": 0, "memory_limit": "1024"}
+        stream(doc)["runtime"] = {"cores": 2, "state": {"sqlite": "state.db"}}
+
+    for mutate, valid in ((configured, True), (wrong, False)):
+        doc = base_source()
+        mutate(doc)
+        assert jsonschema.Draft7Validator(schema.json_schema()).is_valid(doc) == valid
+    assert check(configured) == []
+    assert found(check(wrong)) == [         # in the order of the file: the source's runtime is written last
+        ("unknown-key", "streams[0].runtime.cores", "unknown key 'cores'; `runtime` does not support it"),
+        ("unknown-key", "streams[0].runtime.state", "a stream has no `runtime.state`: set it in the source's "
+                                                    "`runtime` (source.yaml's in a folder), one store for all its "
+                                                    "streams' bookmarks"),
+        ("bad-value", "runtime.threads", "`threads` is a whole number of at least 1, got 0"),
+        ("bad-value", "runtime.memory_limit", "`memory_limit` is a size such as 512MB, 4GB or 80%, got '1024'")]
+
+
+def test_connections_lookups_and_the_state_store_are_checked_as_a_jobs():
+    def configured(doc):
+        doc["spec"]["secrets"] = {"token": {"type": "string", "lookup": {"from": "creds", "field": "token"}},
+                                  "db_password": {"type": "string"}}
+        doc["spec"]["lookups"] = {"creds": {
+            "type": "database", "connection": "admin", "query": "SELECT b64 FROM tokens WHERE id IN (:ids)",
+            "params": {"ids": "{{ config.account_ids }}"},
+            "transforms": {"token": {"type": "builtin", "apply": "base64", "value": "{{ row.b64 }}"}}}}
+        doc["connections"] = {"admin": {"provider": "sqlite", "path": "admin.db"},
+                              "state_db": {"provider": "postgres", "host": "db", "database": "sw", "user": "sw",
+                                           "password": "{{ secrets.db_password }}"}}
+        doc["runtime"] = {"state": {"connection": "state_db", "schema": "sw", "scope": "a:{{ config.account_ids }}"}}
+
+    def wrong(doc):
+        doc["spec"]["secrets"]["token"]["lookup"] = {"from": "nope"}
+        doc["spec"]["lookups"] = {"creds": {"type": "database", "connection": "gone", "query": "SELECT 1"}}
+        doc["connections"] = {"db": {"provider": "postgres", "host": "{{ secrets.token }}", "password": "pw"},
+                              "local": {"provider": "duckdb", "path": "x.duckdb"}}
+        doc["runtime"] = {"state": {"connection": "local", "scope": "{{ secrets.token }}"}}
+
+    for mutate, valid in ((configured, True), (wrong, True)):        # the schema has the keys, not what they name
+        doc = base_source()
+        mutate(doc)
+        assert jsonschema.Draft7Validator(schema.json_schema()).is_valid(doc) == valid
+    assert check(configured) == []
+    assert found(check(lambda doc: doc.update(name="Demo", runtime={"state": {"sqlite": "state.db"}}))) == [
+        ("bad-value", "name", "with runtime.state the source's name is its job name in the state store: lowercase "
+                              "letters, digits and _, starting with a letter")]
+    assert found(check(wrong)) == [
+        ("bad-lookup", "spec.secrets.token.lookup.from", "no lookup 'nope' in spec.lookups"),
+        ("unknown-connection", "spec.lookups.creds.connection", "lookup 'creds': no connection 'gone' in "
+                                                                "`connections`"),
+        ("unused-connection", "connections.db", "connection 'db' is used by no lookup nor runtime.state"),
+        ("secret-placement", "connections.db.host", "{{ secrets.* }} goes only in the connection's credential "
+                                                    "keys (dsn, password)"),
+        ("literal-secret", "connections.db.password", "must be a {{ secrets.NAME }} reference, not a literal"),
+        ("bad-value", "runtime.state.connection", "connection 'local' (provider duckdb) cannot hold the state: use "
+                                                  "`sqlite: FILE`, or a connection whose provider holds state"),
+        ("unknown-reference", "runtime.state.scope", "{{ secrets.token }}: here a reference is {{ config.NAME }}")]
+
+
+def test_a_connections_credentials_are_checked_without_its_connector(monkeypatch):
+    monkeypatch.setattr(job_parts, "load_adapters", lambda providers: ({}, dict.fromkeys(providers, "not installed")))
+    monkeypatch.setattr(job_parts, "check_lookup_drivers", lambda view: [])     # psycopg may be missing too
+
+    def literal(doc):
+        doc["spec"]["lookups"] = {"q": {"type": "database", "connection": "db", "query": "SELECT 1"}}
+        doc["spec"]["secrets"]["db_password"] = {"type": "string"}
+        doc["connections"] = {"db": {"provider": "postgres", "host": "h", "password": "hunter2", "options": {
+            "sslpassword": "{{ secrets.db_password }}", "application_name": "{{ secrets.token }}",
+            "connect_timeout": 5}}}
+
+    assert found(check(literal)) == [
+        ("literal-secret", "connections.db.password", "must be a {{ secrets.NAME }} reference, not a literal"),
+        ("secret-placement", "connections.db.options.sslpassword",
+         "a credential is no option: give it in the connection's dsn or password, as {{ secrets.NAME }}"),
+        ("secret-placement", "connections.db.options.application_name",
+         "{{ secrets.* }} goes only in the connection's credential keys (dsn, password)")]
+
+
 @pytest.mark.parametrize("path", example_sources(), ids=os.path.basename)
 def test_examples_are_valid(path):
     layout = find_source(path)
@@ -305,6 +388,14 @@ def test_examples_match_the_design_doc():
 def test_published_schemas_are_up_to_date(name, schema):
     with open(os.path.join(REPO_ROOT, "docs", "schemas", "%s.schema.json" % name)) as stream_:
         assert json.load(stream_) == schema(), "regenerate with: streamwright validate --export-schema docs/schemas"
+
+
+@pytest.mark.parametrize("document", [schema.json_schema, schema.stream_json_schema], ids=["source", "stream"])
+def test_every_definition_and_top_level_key_says_what_it_is(document):
+    built = document()
+    undescribed = [name for name, part in [*built["definitions"].items(), *built["properties"].items()]
+                   if name != "<<" and "$ref" not in part and not part.get("description")]     # <<: YAML's merge key
+    assert undescribed == []
 
 
 @pytest.mark.parametrize("path", example_sources(), ids=os.path.basename)
@@ -464,6 +555,22 @@ def test_config_inputs_read_in_sql_are_used(query):
     assert check(mutate) == []
     assert codes(check(lambda d: d["spec"]["config"].update(client={"type": "string"}))) == \
         [(WARNING, "unused-input")]
+
+
+@pytest.mark.parametrize(("timezone", "problem"), [
+    ("Asia/Kolkata", None), ("{{ config.tz }}", None),
+    ("Mars/Olympus", "unknown time zone 'Mars/Olympus'"),
+    ("{{ config.tz }}/x", "the whole {{ config.NAME }}"),
+    ("{{ config.zone }}", "'zone' is not declared in spec.config"),
+    ("{{ config.account_ids }}", "config input 'account_ids' is a list: a time zone is a string input")])
+def test_the_sources_timezone_is_a_name_or_a_text_input(timezone, problem):
+    def mutate(d):
+        d["timezone"] = timezone
+        d["spec"]["config"]["tz"] = {"type": "string", "default": "UTC"}
+    issues = check(mutate)
+    errors = [issue for issue in issues if issue.severity == ERROR]
+    assert (problem in messages(errors)) if problem else (errors == [])
+    assert ("tz" in messages(issues)) == (timezone != "{{ config.tz }}")     # read there: not an unused input
 
 
 # * ----------

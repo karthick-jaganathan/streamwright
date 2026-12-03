@@ -34,6 +34,7 @@ from streamwright.core.jobs.manifest import MANIFEST_FILE_NAMES
 from streamwright.core.runtime import plugins
 from streamwright.core.runtime.issues import Issue
 from streamwright.core.runtime.plugins import PluginError
+from streamwright.core.service_configs import included_by
 from streamwright.core.validation.checker import ERROR
 from streamwright.core.validation.marked_yaml import parse_yaml, read_file
 
@@ -92,7 +93,9 @@ def validation_units(path):
             elif name not in overlays:
                 folder = source_files.source_folder(file_path)  # e.g. a streams/ folder given on its own
                 units.append((folder, SOURCE_UNIT) if folder is not None else (file_path, FILE_UNIT))
-    return units
+    included = {file for unit, unit_type in units if unit_type == FILE_UNIT for file in included_by(unit)}
+    return [(unit, unit_type) for unit, unit_type in units      # checked through the serve.yaml including them
+            if unit_type != FILE_UNIT or os.path.realpath(unit) not in included]
 
 
 def _job_issues(report, file):

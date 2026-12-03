@@ -235,11 +235,15 @@ def _by_record(items: Sequence[tuple[str, str, str]], field: str, count: int, *,
 
 
 def _rejection(problems: Sequence[Mapping[str, str]]) -> RowResult:
-    """A rejected record's result: its first reason as the code (e.g. INVALID_HEX_ENCODING), every problem said."""
+    """
+    A rejected record's result: its first reason as the code (e.g. INVALID_HEX_ENCODING) with that problem's field as
+    its details (spec error_fields), every problem said.
+    """
     texts = ["%s (field: %s)" % (item.get("description") or item.get("reason", ""), item["field"]) if "field" in item
              else item.get("description") or item.get("reason", "") for item in problems]
-    return RowResult.failed(next((item["reason"] for item in problems if item.get("reason")), "INVALID_ARGUMENT"),
-                            "; ".join(texts))
+    first = next((item for item in problems if item.get("reason")), None)
+    return RowResult.failed(first["reason"] if first else "INVALID_ARGUMENT", "; ".join(texts),
+                            {"field": first["field"]} if first and first.get("field") else None)
 
 
 def _send(bound: Callable[..., Any], request_class: Any, template: Any, *, field: str,

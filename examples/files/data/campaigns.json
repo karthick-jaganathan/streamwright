@@ -1,0 +1,14 @@
+[
+  {"network": "google_ads", "campaign_id": "1001", "campaign_name": "Brand search", "status": "ENABLED",
+   "channel_type": "SEARCH", "bidding_strategy": "TARGET_CPA"},
+  {"network": "google_ads", "campaign_id": "1002", "campaign_name": "All products", "status": "PAUSED",
+   "channel_type": "PERFORMANCE_MAX", "bidding_strategy": "MAXIMIZE_CONVERSION_VALUE"},
+  {"network": "meta_ads", "campaign_id": "2001", "campaign_name": "Prospecting", "status": "ACTIVE",
+   "channel_type": null, "bidding_strategy": "LOWEST_COST_WITHOUT_CAP"},
+  {"network": "meta_ads", "campaign_id": "2002", "campaign_name": "Retargeting", "status": "ARCHIVED",
+   "channel_type": null, "bidding_strategy": "COST_CAP"},
+  {"network": "microsoft_ads", "campaign_id": "3001", "campaign_name": "Brand search", "status": "Active",
+   "channel_type": "Search", "bidding_strategy": "ManualCpc"},
+  {"network": "microsoft_ads", "campaign_id": "3002", "campaign_name": "In-market audiences", "status": "BudgetPaused",
+   "channel_type": "Audience", "bidding_strategy": "MaxConversions"}
+]

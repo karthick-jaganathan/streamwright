@@ -15,10 +15,11 @@
 # * limitations under the License.
 # **************************************************************************/
 
-"""The `spec` section: inputs, authentication, connector and HTTP defaults."""
+"""The `spec` section: inputs, the time zone, authentication, connector and HTTP defaults."""
 
 
 from streamwright.core.config.inputs import input_definition_problems
+from streamwright.core.config.timezones import timezone_input, timezone_setting_problem
 from streamwright.core.outputs.file_names import config_references, reference_problems
 from streamwright.core.validation import vocabulary as spec
 from streamwright.core.validation.auth import AuthChecker
@@ -32,7 +33,7 @@ class SpecSection(ReferenceSection):
     def check_spec(self, data):
         if "spec" not in data:
             return
-        block = self.check_mapping(data["spec"], spec.INPUT_SECTIONS, ("spec",), container=data, key="spec",
+        block = self.check_mapping(data["spec"], spec.SPEC_KEYS, ("spec",), container=data, key="spec",
                                    what="`spec`")
         if block is None:
             return
@@ -115,6 +116,16 @@ class SpecSection(ReferenceSection):
         if export is not None and "file_name" in export:
             self.check_file_name(export["file_name"], ("export", "file_name"), container=export)
 
+    def check_timezone(self, data):
+        """source.yaml `timezone`: an IANA name, or the whole `{{ config.NAME }}` of a declared text input."""
+        if "timezone" not in data:
+            return
+        problem = timezone_setting_problem(data["timezone"], self.inputs["config"])
+        if problem is not None:
+            self.error(problem[0], ("timezone",), problem[1], data, "timezone")
+        elif timezone_input(data["timezone"]) is not None:
+            self.used_inputs.add(("config", timezone_input(data["timezone"])))
+
     def check_file_name(self, value, path, *, container):
         """A file-name template: the path of an export's file inside the file output's directory."""
         if not self._expect(isinstance(value, str) and value.strip(), "a file-name template, e.g. "
@@ -177,7 +188,7 @@ class SpecSection(ReferenceSection):
         if "rate_limit" in block:
             limit = self.check_mapping(block["rate_limit"], spec.RATE_LIMIT_KEYS, (*path, "rate_limit"),
                                        container=block,
-                                       key="rate_limit", what="`rate_limit`", required=spec.RATE_LIMIT_KEYS)
+                                       key="rate_limit", what="`rate_limit`", required=spec.RATE_LIMIT_REQUIRED)
             if limit is not None:
                 if "requests" in limit:
                     self._expect(isinstance(limit["requests"], int) and not isinstance(limit["requests"], bool)
@@ -185,6 +196,11 @@ class SpecSection(ReferenceSection):
                                  (*path, "rate_limit", "requests"), container=limit, key="requests")
                 if "per" in limit:
                     self.check_duration(limit["per"], (*path, "rate_limit", "per"), limit, "per")
+                if "shared_by" in limit:
+                    shared = limit["shared_by"]
+                    self._expect(isinstance(shared, (str, int)) and not isinstance(shared, bool),
+                                 "text, e.g. {{ config.account_id }}", shared,
+                                 (*path, "rate_limit", "shared_by"), container=limit, key="shared_by")
         if "retry" in block:
             retry = self.check_mapping(block["retry"], spec.RETRY_KEYS, (*path, "retry"), container=block, key="retry",
                                        what="`retry`")

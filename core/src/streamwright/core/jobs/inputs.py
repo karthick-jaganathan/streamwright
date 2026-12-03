@@ -20,9 +20,12 @@ Config and secret values for a job run, through core's input handling (`streamwr
 
 `spec.config` and `spec.secrets` entries are typed definitions (`type`, `items`, `required`, `default`,
 `description`), as in a source: values are coerced to their type, required inputs must have a value and names that
-are not declared are rejected. Every engine and the MCP server use these functions, so a manifest and its flags give
-the same values everywhere.
+are not declared are rejected. Relative dates (`today`, `-1d`) are days in the job's runtime.timezone (UTC by
+default). Every engine and the MCP server use these functions, so a manifest and its flags give the same values
+everywhere.
 """
+
+import datetime
 
 from streamwright.core.config.inputs import (
     InputError,
@@ -31,12 +34,17 @@ from streamwright.core.config.inputs import (
     resolve_inputs,
     secrets_from_env,
 )
+from streamwright.core.config.timezones import DEFAULT_TIMEZONE, resolve_timezone, timezone_info
+from streamwright.core.jobs.fields import Field
 
 __all__ = [
+    "TIMEZONE_FIELD",
     "InputError",
     "declared_inputs",
     "effective_config",
     "job_inputs",
+    "job_timezone",
+    "job_today",
     "parse_set",
     "read_config_values",
     "secret_values",
@@ -83,9 +91,32 @@ def declared_inputs(job, section):
     return definitions
 
 
+TIMEZONE_FIELD = Field("string", default=DEFAULT_TIMEZONE,
+                       description="the time zone of relative dates (config today, -1d), of read paths' {today}, "
+                                   "{day} and {hour}, of output file names and of the SQL session's current_date: an "
+                                   "IANA name such as Asia/Kolkata, or {{ config.NAME }} of a string input (a "
+                                   "fan_out pass's own, e.g. bound to its account)")
+
+
+def job_timezone(job, config=None):
+    """
+    The job's runtime.timezone (UTC by default). `{{ config.NAME }}` takes the input's value from `config` (the run's
+    or pass's values), else its default.
+    """
+    runtime = job.get("runtime") if isinstance(job.get("runtime"), dict) else {}
+    return resolve_timezone(runtime.get("timezone"), declared_inputs(job, "config"), config, "runtime.timezone")
+
+
+def job_today(job, now=None, config=None):
+    """Today in the job's time zone (job_timezone with `config`): the day `today` and `-1d` count from."""
+    here = timezone_info(job_timezone(job, config))
+    return (now or datetime.datetime.now(datetime.UTC)).astimezone(here).date()
+
+
 def effective_config(job, provided=None):
     """spec.config resolved with the `provided` values: defaults, required checks, types, unknown names."""
-    return resolve_inputs(declared_inputs(job, "config"), dict(provided or {}), "config")
+    provided = dict(provided or {})
+    return resolve_inputs(declared_inputs(job, "config"), provided, "config", today=job_today(job, config=provided))
 
 
 def secret_values(job, provided=None, environ=None):
@@ -97,7 +128,7 @@ def secret_values(job, provided=None, environ=None):
     values = dict(provided or {})
     for name, value in secrets_from_env(list(declared), environ).items():
         values.setdefault(name, value)
-    return resolve_inputs(declared, values, "secrets", hide_values=True,
+    return resolve_inputs(declared, values, "secrets", today=job_today(job), hide_values=True,
                           config_names=tuple(declared_inputs(job, "config")))
 
 

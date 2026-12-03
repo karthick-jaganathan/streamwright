@@ -363,6 +363,12 @@ silently ignored. Which provider error codes are worth retrying is data, not cod
 `ConnectorDefinition.retry_codes`, every `ConnectorError` carries all of its provider `codes`, and a `retry.codes` list
 replaces the defaults (one rule for streams, steps and outputs: `net.policies.retryable_error`).
 
+What a rejected apply row's error holds beyond its code and message is data too: a connector names those fields in
+`ConnectorDefinition.error_fields` (Meta's `subcode`, Google Ads' `category`) and returns them as
+`RowResult.failed(code, message, details)` (or `ConnectorError(details=...)` for a call rejected whole). A job's
+`apply.error_rules` match them (`streamwright.core.runtime.error_rules`); a connector's own `error_rules` (e.g. a bad
+token fails the batch) come after the job's, and `validate` refuses a rule naming a field the connector does not declare.
+
 A connector built on a vendor library names that library's loggers in `ConnectorDefinition.loggers`
 (e.g. `("google.ads.googleads.client",)`). These are data: `streamwright connectors` lists them, with
 the installed versions of the libraries the connector's distribution requires, so users know what to
@@ -425,7 +431,7 @@ a removed argument, a new edge) and force a code change for something that is co
 
 ## 7. Coding standards and certification
 
-### Coding standards (enforced in CI with ruff, mypy on the SDK)
+### Coding standards (enforced in CI with ruff, and mypy on the SDK)
 
 | Rule | Enforcement |
 |---|---|
@@ -436,7 +442,7 @@ a removed argument, a new edge) and force a code change for something that is co
 | Complexity ≤ 15 per function; modules ≤ 400 lines after the license banner (tests exempt). | ruff `C901` (`max-complexity = 15`); `scripts/check_code_standards.py` `module-too-long` (blocking via `make lint`) |
 | Every Python file opens (after an optional `#!` line) with the Apache-2.0 banner of `core/src/streamwright/core/jobs/state/tables/leases.py`: `# * Copyright YYYY Karthick Jaganathan` and the license notice. Shell scripts, Makefiles, Dockerfiles and YAML (examples, compose, workflows) carry the same banner. | `scripts/check_code_standards.py` `license-header` (Python; blocking via `make lint`) |
 | Lint baseline: `E`, `W`, `F`, `I`, `B`, `UP`, `SIM`, `C4`, `PIE`, `RET`, `PL`, `RUF`, `N`, `C90` | `make lint` (ruff + `scripts/check_code_standards.py`, vendored identically in streamwright-spark and streamwright-mcp), blocking in `make test` and CI |
-| Typed public SDK | `mypy --strict streamwright.core.sdk streamwright.spark.sdk` |
+| Typed public SDK (its `testing` fakes excepted) | `make typecheck` in streamwright (CI) and streamwright-spark: `mypy --strict` on `streamwright.core.sdk` and `streamwright.spark.sdk` |
 
 ### Certification
 

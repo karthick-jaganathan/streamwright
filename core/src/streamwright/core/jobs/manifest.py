@@ -33,6 +33,9 @@ import re
 
 import yaml
 
+from streamwright.core.config.reader import cannot_read, invalid_yaml
+from streamwright.core.jobs.lookups.work import translate_work
+
 __all__ = [
     "MANIFEST_FILE_NAMES",
     "MAX_MANIFEST_BYTES",
@@ -87,7 +90,7 @@ def read_local(location, limit):
         with open(path, encoding="utf-8") as stream:
             return stream.read(limit + 1)
     except OSError as exc:
-        raise JobError("cannot read %r: %s" % (path, exc.strerror or type(exc).__name__)) from exc
+        raise JobError(cannot_read(path, exc)) from exc
 
 
 def manifest_directory(location):
@@ -119,10 +122,7 @@ def _parse(text, where):
     try:
         data = loader.get_single_data()
     except yaml.YAMLError as exc:
-        mark = getattr(exc, "problem_mark", None)
-        position = " at line %d, column %d" % (mark.line + 1, mark.column + 1) if mark is not None else ""
-        problem = getattr(exc, "problem", None)
-        raise JobError("%s is not valid YAML%s%s" % (where, position, ": %s" % problem if problem else "")) from None
+        raise JobError(invalid_yaml(where, exc)) from None
     finally:
         loader.dispose()
     if not isinstance(data, dict):
@@ -130,22 +130,28 @@ def _parse(text, where):
     return data
 
 
-def load_job(location, overlays=(), readers=None):
-    """The manifest at `location` (a path, a directory or a URI with a reader) with `overlays` merged in order."""
+def load_job(location, overlays=(), readers=None, *, written=False):
+    """
+    The manifest at `location` (a path, a directory or a URI with a reader) with `overlays` merged in order, its work
+    (top-level fan_out) in the engines' shape (lookups.work); `written`: as written (an overlay to merge).
+    """
     job = _read(location, readers)
     for overlay in overlays:
         job = merge_overlay(job, _read(overlay, readers))
-    return job
+    return job if written else translate_work(job)
 
 
-def load_job_text(text, overlays=(), readers=None):
-    """A manifest given as YAML text, with `overlays` (locations) merged in order."""
+def load_job_text(text, overlays=(), readers=None, *, written=False):
+    """
+    A manifest given as YAML text, with `overlays` (locations) merged in order, its work in the engines' shape;
+    `written`: as written.
+    """
     if not isinstance(text, str):
         raise JobError("the job text must be a string, not %s" % type(text).__name__)
     job = _parse(text, "the job text")
     for overlay in overlays:
         job = merge_overlay(job, _read(overlay, readers))
-    return job
+    return job if written else translate_work(job)
 
 
 def merge_overlay(base, overlay):

@@ -17,7 +17,14 @@
 
 import pytest
 
+from streamwright.core.runtime.logs.run_file import LOG_DIR_ENV
 from streamwright.core.sdk.testing import FakeApi
+
+
+@pytest.fixture(autouse=True)
+def _no_shell_log_dir(monkeypatch):
+    """A run writes a log file of its own only where its test says (--log-dir), never in the shell's log folder."""
+    monkeypatch.delenv(LOG_DIR_ENV, raising=False)
 
 
 @pytest.fixture

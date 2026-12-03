@@ -153,6 +153,9 @@ fields it named, and the request id Google's support asks for (`RequestInfo`). T
 response headers (Google's advice), so a request with many invalid records reports every one. A step's or output's
 `retry: {codes: [...]}` replaces the retried codes.
 
+A rejected record keeps Google's reason as its code (`INVALID_HEX_ENCODING`) and, for `apply.error_rules`, the record's
+`field` (`user_data.user_identifiers`).
+
 ## Engines
 
 ### Execution & Behavior

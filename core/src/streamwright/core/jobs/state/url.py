@@ -55,8 +55,8 @@ from streamwright.core.jobs.state.target import describe_url
 
 ENV_STATE_URL = "STREAMWRIGHT_STATE_URL"
 
-__all__ = ["DRIVERS", "ENV_STATE_URL", "ResolvedStateUrl", "migration_runner_for_url", "missing_driver", "open_url",
-           "resolve_state_url", "sqlite_connect"]
+__all__ = ["DRIVERS", "ENV_STATE_URL", "ResolvedStateUrl", "StateDatabaseMissingError", "migration_runner_for_url",
+           "missing_driver", "open_url", "resolve_state_url", "sqlite_connect"]
 
 _MEMORY = ("", ":memory:")
 _OUR_PARAMETERS = ("schema", "catalog")
@@ -159,20 +159,21 @@ def _driver(*names):
     raise ImportError("this state URL needs %s installed" % " or ".join(names))
 
 
-def _duckdb(url, parsed, schema, catalog):
+def _duckdb(url, parsed, schema, catalog, read_only=False):
     duckdb = _driver("duckdb")
     path = _file_path(parsed)
     if path == ":memory:":
         database = duckdb.connect(":memory:")
         return ResolvedStateUrl(url, parsed.scheme, DuckDBDialect(), database.cursor, schema, catalog,
                                 keepalive=database)
-    return ResolvedStateUrl(url, parsed.scheme, DuckDBDialect(), lambda: duckdb.connect(path).cursor(), schema,
-                            catalog)
+    return ResolvedStateUrl(url, parsed.scheme, DuckDBDialect(), lambda: duckdb.connect(path, read_only=read_only)
+                            .cursor(), schema, catalog)
 
 
 def _postgres(url, parsed, query, schema):
+    # %20, not +, for a space: libpq decodes percent signs only (options=-c%20statement_timeout%3D10000)
     driver_url = urllib.parse.urlunparse(parsed._replace(scheme="postgresql", query=urllib.parse.urlencode(
-        [(key, value) for key, value in query if key not in _OUR_PARAMETERS])))
+        [(key, value) for key, value in query if key not in _OUR_PARAMETERS], quote_via=urllib.parse.quote)))
 
     def connect():
         try:
@@ -198,8 +199,10 @@ def _mysql(url, parsed, schema):
     return ResolvedStateUrl(url, parsed.scheme, MySQLDialect(), connect, schema or database or DEFAULT_SCHEMA)
 
 
-def resolve_state_url(url: str | None = None, schema: str | None = None) -> ResolvedStateUrl:
-    """A state URL (or STREAMWRIGHT_STATE_URL) resolved; `schema` overrides the URL's."""
+def resolve_state_url(url: str | None = None, schema: str | None = None, *,
+                      read_only: bool = False) -> ResolvedStateUrl:
+    """A state URL (or STREAMWRIGHT_STATE_URL) resolved; `schema` overrides the URL's; `read_only`: DuckDB opens the
+    file read-only."""
     effective = url or os.environ.get(ENV_STATE_URL)
     if not effective:
         raise ValueError("no state database URL provided: give --url or set %s" % ENV_STATE_URL)
@@ -211,12 +214,16 @@ def resolve_state_url(url: str | None = None, schema: str | None = None) -> Reso
     if scheme in ("sqlite", "sqlite3"):
         return _sqlite(effective, parsed, schema)
     if scheme == "duckdb":
-        return _duckdb(effective, parsed, schema or DEFAULT_SCHEMA, values.get("catalog"))
+        return _duckdb(effective, parsed, schema or DEFAULT_SCHEMA, values.get("catalog"), read_only)
     if scheme in ("postgresql", "postgres"):
         return _postgres(effective, parsed, query, schema)
     if scheme == "mysql":
         return _mysql(effective, parsed, schema)
     raise ValueError("unsupported state database URL scheme %r (sqlite, duckdb, postgresql, mysql)" % scheme)
+
+
+class StateDatabaseMissingError(ValueError):
+    """A SQLite or DuckDB state file a reader asked for is not there (no run has created it yet)."""
 
 
 def _require_file(resolved: ResolvedStateUrl) -> None:
@@ -225,7 +232,7 @@ def _require_file(resolved: ResolvedStateUrl) -> None:
         return
     path = _file_path(urllib.parse.urlparse(resolved.url))
     if path != ":memory:" and not os.path.exists(path):
-        raise ValueError("no state database at %s (`streamwright state migrate` creates it)" % path)
+        raise StateDatabaseMissingError("no state database at %s (`streamwright state migrate` creates it)" % path)
 
 
 def migration_runner_for_url(url: str | None = None, schema: str | None = None, *,
@@ -237,15 +244,18 @@ def migration_runner_for_url(url: str | None = None, schema: str | None = None, 
     return resolved.make_runner()
 
 
-def open_url(url: str | None = None, schema: str | None = None, *, existing: bool = False):
+def open_url(url: str | None = None, schema: str | None = None, *, existing: bool = False,
+             read_only: bool = False):
     """
     A SqlStateStore for a state database URL (it keeps an in-memory database open). `existing`: a SQLite or DuckDB
-    file must be there already (a read never leaves an empty database behind).
+    file must be there already (a read never leaves an empty database behind). `read_only`: a reader's store (SQLite
+    takes no write lock, DuckDB opens the file read-only).
     """
-    resolved = resolve_state_url(url=url, schema=schema)
+    resolved = resolve_state_url(url=url, schema=schema, read_only=read_only)
     if existing:
         _require_file(resolved)
     store = SqlStateStore(resolved.connect, resolved.dialect, schema=resolved.schema, catalog=resolved.catalog,
                           target=resolved.target)
     store.keepalive = resolved.keepalive
+    store.read_only = read_only
     return store

@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 import requests
 
 from streamwright.core.config import grammar
+from streamwright.core.config.timezones import timezone_info
 from streamwright.core.engine import sql
 from streamwright.core.engine.bookmarks import BookmarkStore
 from streamwright.core.engine.builders import QueryBuilders
@@ -52,6 +53,7 @@ from streamwright.core.runtime.logs import RunMetrics
 from streamwright.core.runtime.logs.context import bind
 from streamwright.core.runtime.source_connectors import select_transport
 from streamwright.core.runtime.templates import json_numbers
+from streamwright.core.sql.macros import MacroError, load_macros
 
 __all__ = ["CollectedStream", "SourceError", "SourceRunner", "partition_key"]
 
@@ -169,12 +171,17 @@ class SourceRunner:
     """
 
     def __init__(self, source, config, secrets, state=None, output=None, today=None, session=None,  # noqa: PLR0917 (public API)
-                 clock=time.monotonic, sleep=time.sleep, redact=None, allowed_connectors=None, metrics=None, plan=None):
+                 clock=time.monotonic, sleep=time.sleep, redact=None, allowed_connectors=None, metrics=None, plan=None,
+                 run_ts=None, timezone=None):
+        """`run_ts` (default: now) and `timezone` (an IANA name; default UTC) date file read paths; `today`
+        defaults to the run's day there."""
         self.source = source = grammar.to_internal(copy.deepcopy(source))
+        self.run_ts = run_ts or datetime.datetime.now(datetime.UTC)
+        self.timezone = timezone
         self.config = config
         self.secrets = secrets
         self.output = output
-        self.today = today or datetime.date.today()
+        self.today = today or self.run_ts.astimezone(timezone_info(timezone)).date()
         self.redact = redact or Redactor()
         for value in secrets.values():
             self.redact.add(value)
@@ -198,7 +205,12 @@ class SourceRunner:
                 self.export_owner.setdefault(export, stream["name"])
         self.plan = plan  # an already compiled plan may be passed by the CLI
         self.allowed_connectors = allowed_connectors
-        self.sandbox = None  # the run's DuckDB, opened when the first stream runs
+        try:
+            self.macros = load_macros(source.get("macros"))  # its files absolute (config.loader.read_source)
+        except MacroError as exc:
+            raise SourceError(str(exc)) from None
+        self.sandbox = None  # the running stream's DuckDB, opened when it first needs it
+        self.limits = None   # its threads and memory_limit (_limits)
         self.incomplete = {}  # stream -> why it lacks partitions: it skipped some, or a `from_stream` parent lost some
         self.collected = {}  # parent stream -> (fields) -> Distinct rows of their values, for `from_stream`
         self.partitions_planner = PartitionPlanner(self)
@@ -211,7 +223,7 @@ class SourceRunner:
         self.transport = select_transport(self.connector) if self.connector is not None else None
         self.query_builders = QueryBuilders(self.allowed_connectors)
         self.http = AuthFactory.render_http(source, self._scopes(), secrets)
-        self.clients = ClientFactory(self.context, self.session, self.authenticator, self.http)
+        self.clients = ClientFactory(self.context, self.session, self.authenticator, self.http, owner=self.provider)
 
     def _scopes(self, partition=None, window=None):
         scopes = {"config": self.config, "today": self.today}
@@ -228,6 +240,8 @@ class SourceRunner:
         stream is checked (SQL, connectors, query builders) before the first request.
         """
         selected = list(selected or list(self.streams))
+        for line in self.macros.described():
+            LOG.info(line, extra=logs.fields(event="macros"))
         try:
             for name in prepare_run(self, selected):
                 self._run_stream(self.streams[name])
@@ -253,21 +267,40 @@ class SourceRunner:
             output = _CollectOutput(enqueue, exports)
             child = SourceRunner(self.source, self.config, self.secrets, state=state, output=output, today=self.today,
                                  session=self.session, clock=self.clock, sleep=self.sleep, redact=self.redact,
-                                 allowed_connectors=self.allowed_connectors, plan=self.plan)
+                                 allowed_connectors=self.allowed_connectors, plan=self.plan, run_ts=self.run_ts,
+                                 timezone=self.timezone)
             final_state = child.run([name])
             collected._result = (final_state, name in child.incomplete)
 
         return CollectedStream(produce)
 
     def _workspace(self):
-        """The run's DuckDB (sql.Sandbox), opened when the first stream runs."""
+        """
+        The running stream's DuckDB (sql.Sandbox) with the source's macros and the stream's limits (_limits): opened
+        when it first needs it, kept for the next streams with the same limits (streams share nothing in it).
+        """
         if self.sandbox is None:
-            self.sandbox = sql.Sandbox()
+            self.sandbox = sql.Sandbox(macros=self.macros, limits=self.limits)
         return self.sandbox
+
+    def _limits(self, stream):
+        """A stream's threads and memory_limit: sql.LIMITS, then the source's `runtime`, then the stream's."""
+        limits = dict(sql.LIMITS)
+        for runtime in (self.source.get("runtime"), stream.get("runtime")):
+            limits.update({key: value for key, value in (runtime or {}).items() if key in sql.LIMITS})
+        return limits
 
     def _run_stream(self, stream):
         """Runs one stream (`transform.mode`: page or run) and writes its exports."""
         name = stream["name"]
+        limits = self._limits(stream)
+        if self.sandbox is not None and limits != self.limits:
+            self.sandbox.close()             # its own limits: its own DuckDB
+            self.sandbox = None
+        self.limits = limits
+        if limits != dict(sql.LIMITS):
+            LOG.info("stream %r: its SQL runs with %s DuckDB thread(s) and memory_limit %s (runtime)", name,
+                     limits["threads"], limits["memory_limit"], extra=logs.fields(event="stream_runtime", stream=name))
         plan = self.plan.streams[name]
         for _, _, parent in plan.parents:
             if parent in self.incomplete:  # it gave this stream fewer partitions (parents run first)
@@ -296,6 +329,7 @@ class SourceRunner:
             context = ConnectorContext(self.provider, self.redact, retry=self.clients.retry_policy(stream),
                                        rate_limiter=limiter, sleep=self.sleep, metrics=self.metrics, clock=self.clock,
                                        default_codes=self.connector.retry_codes)
+            context.run_ts, context.timezone = self.run_ts, self.timezone
             self.connector_session.connect(context)
         return client, context
 

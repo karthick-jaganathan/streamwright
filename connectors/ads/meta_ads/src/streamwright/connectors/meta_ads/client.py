@@ -225,15 +225,20 @@ def translate_error(exc: Exception) -> ConnectorError | None:
     """The ConnectorError of a Graph API or connection exception; None for exceptions that are not API errors."""
     if isinstance(exc, FacebookRequestError):
         code, subcode, status = exc.api_error_code(), exc.api_error_subcode(), exc.http_status()
-        trace = _error_body(exc).get("fbtrace_id")
+        body = _error_body(exc)
+        trace = body.get("fbtrace_id")
         details = ["code %s" % code] + (["subcode %s" % subcode] if subcode else []) + ["HTTP %s" % status] + \
             (["fbtrace_id %s" % trace] if trace else [])
         # the codes worth retrying are configuration (the spec's `retry_codes`, or a stream's `retry.codes`);
         # Meta's own transient flag and a 5xx are the vendor's judgement
         transient = bool(exc.api_transient_error()) or (isinstance(status, int) and status >= 500)
+        # the error's fields beyond its code and message (spec ERROR_FIELDS): what a job's error rules match
+        fields = {"subcode": subcode, "type": exc.api_error_type(), "title": body.get("error_user_title"),
+                  "http_status": status, "fbtrace_id": trace}
         return ConnectorError("meta_ads: %s (%s)" % (api_message(exc), ", ".join(details)),
                               codes=(code, subcode), retryable=transient,
-                              retry_after=_regain_seconds(exc.http_headers()))
+                              retry_after=_regain_seconds(exc.http_headers()),
+                              details={key: value for key, value in fields.items() if value not in (None, "")})
     if isinstance(exc, (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
                         requests.exceptions.ContentDecodingError)):  # including connections dropped mid-page
         return ConnectorError("meta_ads: %s: %s" % (type(exc).__name__, exc), retryable=True)

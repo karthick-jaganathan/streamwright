@@ -132,12 +132,10 @@ class LocalLocation:
         if is_local_glob(location):
             raise AccessError("%s has a glob character (*, ? or [) in its path: it cannot be read by name" % location)
 
-    def resolve_files(self, path: str) -> list[tuple[str, str]]:
+    def matches(self, path: str) -> tuple[bool, list[str]]:
         """
-        [(real path, root)] of the files a rendered path names, in name order: the file, or each file a glob (*, ?,
-        [ab], ** for any folders) matches; none when nothing matches. Checked before anything is read (AccessError):
-        no `..`, the path's fixed part inside a root and, once symbolic links are followed, every file too. A path that
-        names a folder is a ReadError.
+        (whether `path` is a glob, the paths it names in name order, as found: links not followed). AccessError for a
+        path that goes up a folder or whose fixed part is outside the roots.
         """
         problem = local_path_problem(path)
         if problem:
@@ -145,12 +143,19 @@ class LocalLocation:
         full = path if os.path.isabs(path) else os.path.join(self.roots[0], path)
         if self.root_of(os.path.realpath(_fixed_part(full))) is None:
             raise self._outside(path)
-        pattern = is_local_glob(path)
-        if pattern:
-            written = path if os.path.isabs(path) else os.path.join(glob.escape(self.roots[0]), path)
-            matches = sorted(glob.glob(written, recursive=True))
-        else:
-            matches = [full] if os.path.lexists(full) else []
+        if not is_local_glob(path):
+            return False, [full] if os.path.lexists(full) else []
+        written = path if os.path.isabs(path) else os.path.join(glob.escape(self.roots[0]), path)
+        return True, sorted(glob.glob(written, recursive=True))
+
+    def resolve_files(self, path: str) -> list[tuple[str, str]]:
+        """
+        [(real path, root)] of the files a rendered path names, in name order: the file, or each file a glob (*, ?,
+        [ab], ** for any folders) matches; none when nothing matches. Checked before anything is read (AccessError):
+        no `..`, the path's fixed part inside a root and, once symbolic links are followed, every file too. A path that
+        names a folder is a ReadError.
+        """
+        pattern, matches = self.matches(path)
         files: list[tuple[str, str]] = []
         for found in matches:
             real = self._checked(path, found, files)

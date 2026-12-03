@@ -364,6 +364,26 @@ def test_run_mode_step_failures_name_the_stream_and_step_and_write_nothing(api):
 # * page mode
 # * ---------
 
+def test_a_streams_runtime_sets_its_duckdb_threads_and_memory_and_equal_limits_share_one_duckdb(api, monkeypatch):
+    settings = []
+
+    class Recorded(sql.Sandbox):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            settings.append(self._quiet.execute(
+                "SELECT current_setting('threads'), current_setting('memory_limit')").fetchone())
+
+    monkeypatch.setattr(sql, "Sandbox", Recorded)
+    api.routes[("GET", "/items")] = lambda request: (200, {"data": [{"id": 1}]})
+    streams = [page_stream(name, {"operation": {"path": "/items"}}, "SELECT (record->>'id')::BIGINT AS id FROM records",
+                           records={"path": "data"}, primary_key=["id"], **keys)
+               for name, keys in (("a", {}), ("b", {"runtime": {"threads": 2}}), ("c", {"runtime": {"threads": 2}}))]
+    output = run(source_with(api, *streams, runtime={"memory_limit": "512MB"}))
+    assert [name for name, _ in output.records] == ["a", "b", "c"]
+    # the plan's DuckDB (the defaults); a's (the source's memory_limit); b's own threads, kept for c (the same limits)
+    assert settings == [(1, "953.6 MiB"), (1, "488.2 MiB"), (2, "488.2 MiB")]
+
+
 def test_page_mode_runs_steps_and_exports_per_page(api):
     pages = [[{"id": 2}], [{"id": 1}]]
 

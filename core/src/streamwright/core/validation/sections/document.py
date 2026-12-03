@@ -20,11 +20,22 @@
 import os
 import re
 
+import yaml
+
 from streamwright.core.config import loader
 from streamwright.core.runtime.text import suggest
+from streamwright.core.sql.macros import NO_MACROS, check_macros
 from streamwright.core.validation import vocabulary as spec
-from streamwright.core.validation.checker import DURATION, ERROR, Checker, describe
+from streamwright.core.validation.checker import DURATION, ERROR, FILES_NOT_READ, Checker, describe
+from streamwright.core.validation.job_parts import job_part_inputs, job_part_problems
 from streamwright.core.validation.sections.stream_context import NAME, transform_steps
+
+_MEMORY_LIMIT = re.compile(spec.MEMORY_LIMIT_PATTERN)
+
+
+def _shown(value):
+    """A value as a finding shows it: a scalar as written (0, '1024'), anything else by its kind."""
+    return repr(value) if isinstance(value, (str, int, float)) else describe(value)
 
 
 class DocumentSection(Checker):
@@ -42,6 +53,7 @@ class DocumentSection(Checker):
         self.streams = []        # the source's streams
         self.stream_names = {}   # lowercase stream name -> index of the first stream with it
         self.export_owners = {}  # lowercase export name -> (export name, index of its stream)
+        self.macros = NO_MACROS  # what its `macros:` files make (None: not read, see check_macros)
 
     # document ----------------------------------------------------------------
 
@@ -70,9 +82,14 @@ class DocumentSection(Checker):
             self._expect(isinstance(data["description"], str), "text", data["description"], ("description",),
                          container=data, key="description")
         self.check_spec(data)
+        self.check_timezone(data)
         self.check_auth(data)
         self.check_http_defaults(data)
         self.check_export_defaults(data)
+        self.check_macros(data)
+        if "runtime" in data:
+            self.check_runtime(data, ())
+        self.check_job_parts(data)
         self.check_streams(data)
         streams = data.get("streams") if isinstance(data.get("streams"), list) else []
         queries = " ".join(step["select"] for stream in streams if isinstance(stream, dict)
@@ -92,6 +109,65 @@ class DocumentSection(Checker):
     def spec_section(self, data, section):
         spec_block = data.get("spec")
         return spec_block.get(section) if isinstance(spec_block, dict) else None
+
+    def check_runtime(self, container, path):
+        """
+        `runtime` of source.yaml or a stream: the DuckDB its streams' SQL runs in, `threads` (a whole number of at
+        least 1) and `memory_limit` (a size DuckDB takes); source.yaml's `state` is checked with the job parts.
+        """
+        runtime = self.check_mapping(container["runtime"], spec.SOURCE_RUNTIME_KEYS, (*path, "runtime"),
+                                     container=container, key="runtime", what="`runtime`")
+        if runtime is None:
+            return
+        if "state" in runtime and path:
+            self.error("unknown-key", (*path, "runtime", "state"), "a stream has no `runtime.state`: set it in "
+                       "the source's `runtime` (source.yaml's in a folder), one store for all its streams' bookmarks",
+                       runtime, "state")
+        threads = runtime.get("threads")
+        if "threads" in runtime and not (isinstance(threads, int) and not isinstance(threads, bool) and threads >= 1):
+            self.error("bad-value", (*path, "runtime", "threads"), "`threads` is a whole number of at least 1, got "
+                       "%s" % _shown(threads), runtime, "threads")
+        limit = runtime.get("memory_limit")
+        if "memory_limit" in runtime and not (isinstance(limit, str) and _MEMORY_LIMIT.match(limit.strip())):
+            self.error("bad-value", (*path, "runtime", "memory_limit"), "`memory_limit` is a size such as 512MB, "
+                       "4GB or 80%%, got %s" % _shown(limit), runtime, "memory_limit")
+
+    def check_job_parts(self, data):
+        """`connections`, spec.lookups with the inputs' `lookup:` and runtime.state: as a DuckDB job's."""
+        for severity, code, path, message in job_part_problems(data):
+            self._add(severity, code, path, message)
+        self.used_inputs.update(job_part_inputs(data))
+
+    def check_macros(self, data):
+        """
+        `macros:`, the .sql files of CREATE MACRO statements its steps call (core.sql.macros), relative to the
+        source's folder: read and checked only when the source is (a text source has no folder: `files-not-read`, and
+        its steps' SQL is not compiled).
+        """
+        if "macros" not in data:
+            return
+        paths = data["macros"]
+        if not self._expect(isinstance(paths, list) and bool(paths) and all(
+                isinstance(path, str) and path.strip() for path in paths), "a list of .sql files", paths, ("macros",),
+                container=data, key="macros"):
+            return
+        if self.file is None:
+            self.macros = None
+            self.warn(FILES_NOT_READ, ("macros",), "a source given as text has no folder: its macro files are not "
+                      "read, nor its steps' SQL compiled", data, "macros")
+            return
+        folder = os.path.dirname(os.path.abspath(self.file))
+        self.macros, problems = check_macros(paths, folder)
+        files = [os.path.normpath(os.path.join(folder, path)) for path in paths]
+        for problem in problems:
+            if problem.line is not None:
+                mark = yaml.Mark(problem.file, 0, problem.line - 1, 0, None, None)
+                self._add(ERROR, "bad-macro", (), problem.message, mark=mark, file=problem.file)
+            elif problem.file in files:
+                index = files.index(problem.file)
+                self.error("bad-macro", ("macros", index), "%s: %s" % (paths[index], problem.message), paths, index)
+            else:
+                self.error("bad-macro", ("macros",), "%s: %s" % (problem.file, problem.message), data, "macros")
 
     def check_name(self, value, path, container, key):
         if self._expect(isinstance(value, str), "a name", value, path, container=container,

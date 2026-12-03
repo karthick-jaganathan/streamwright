@@ -33,7 +33,10 @@ spec:                            # Declares runtime parameters and credentials
     batch_limit: {type: integer, default: 500}
     start_date: {type: date, required: false}
   secrets:                       # Redacted credentials from STREAMWRIGHT_SECRET_<NAME> or --secrets
-    api_key: {type: string, required: true}
+    api_key: {type: string, lookup: {from: keys, field: api_key}}   # or from a lookup, unless given
+    db_password: {type: string}
+  lookups:                       # Optional: values fetched when a run starts (database, command, function, ...)
+    keys: {type: command, command: [fetch-api-key, "{{ config.tenant_id }}"]}   # needs --allow-lookup-exec
 
 auth:                            # Built-in HTTP authentication (or use provider for an installed connector)
   type: bearer
@@ -55,6 +58,14 @@ http:                            # Optional HTTP defaults shared by all streams
   records: {path: data}          # Dotted path to extract a record array from its envelope
   rate_limit: {requests: 10, per: 1s}
   retry: {codes: [429, 500, 502, 503, 504], max_attempts: 5, backoff: exponential}
+
+macros: [macros.sql]             # Optional: .sql files of CREATE MACRO statements the steps call by name
+connections:                     # Optional: the databases spec.lookups query and runtime.state lives in (a job's)
+  state_db: {provider: postgres, host: db.internal, database: sw, user: sw, password: "{{ secrets.db_password }}"}
+runtime:                         # Optional: the streams' DuckDB (default 1 thread, 1GB) and the runs' state store
+  threads: 2
+  memory_limit: 2GB
+  state: {connection: state_db, scope: "tenant:{{ config.tenant_id }}"}   # or {sqlite: state.db}; default: --state FILE
 
 # Streams can be declared inline under `streams:` or as individual YAML files in `streams/<name>.yaml`.
 ```
@@ -107,6 +118,8 @@ export:                          # Final output datasets and identity contracts
   items:
     step: cleaned_items
     primary_key: [item_id]
+
+# runtime: {threads: 4, memory_limit: 4GB}   # Optional: this stream's DuckDB (replacing source.yaml's, key by key)
 ```
 
 ### 3. Programmatic Schemas

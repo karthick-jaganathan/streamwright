@@ -231,7 +231,7 @@ def account_entities(soap):
 def test_the_microsoft_ads_example_runs_end_to_end(soap, api, capsys, caplog, monkeypatch):
     for name, value in SECRETS.items():
         monkeypatch.setenv("STREAMWRIGHT_SECRET_" + name.upper(), value)
-    today = datetime.date.today().isoformat()
+    today = datetime.datetime.now(datetime.UTC).date().isoformat()
     soap.handlers["SubmitGenerateReport"] = submitted(lambda xml: "job-" + re.search(r"<\w+:long>(\d+)<", xml).group(1))
     soap.handlers["PollGenerateReport"] = lambda xml: status("Success", "%s/reports/%s.zip?sv=1&sig=SAS-SECRET" % (
         api.url, re.search(r"ReportRequestId>([\w-]+)<", xml).group(1)))
@@ -297,7 +297,7 @@ def test_the_microsoft_ads_example_runs_end_to_end(soap, api, capsys, caplog, mo
                  "<Columns><CampaignPerformanceReportColumn>TimePeriod</CampaignPerformanceReportColumn>",
                  "<AccountIds><long>123456</long></AccountIds>", "<CustomerAccountId>123456</CustomerAccountId>",
                  "<CustomerId>555</CustomerId>", "<DeveloperToken>dev-token-1</DeveloperToken>",
-                 "<CustomDateRangeStart><Day>%d</Day>" % datetime.date.today().day):
+                 "<CustomDateRangeStart><Day>%d</Day>" % datetime.datetime.now(datetime.UTC).date().day):
         assert part in unprefixed(xml)
     assert [name for name in operations if "Report" in name] == ["SubmitGenerateReport", "PollGenerateReport"] * 2
     assert soap.token_requests[0]["client_id"] == "client-1" and soap.token_requests[0]["tenant"] == "common"
@@ -495,7 +495,7 @@ def test_oauth_failures_stop_the_run(soap, monkeypatch):
 def test_network_logs_show_the_soap_messages_redacted(soap, api, capsys, monkeypatch, sdk_logs):
     for name, value in SECRETS.items():
         monkeypatch.setenv("STREAMWRIGHT_SECRET_" + name.upper(), value)
-    today = datetime.date.today().isoformat()
+    today = datetime.datetime.now(datetime.UTC).date().isoformat()
     soap.handlers["SubmitGenerateReport"] = submitted(lambda xml: "job-1")
     soap.handlers["PollGenerateReport"] = lambda xml: status("Success", api.url + "/r.zip?sv=1&sig=SAS-SECRET")
     api.routes[("GET", "/r.zip")] = lambda request: (200, report([[today, "123456", "1", "A", "1", "1", "1"]]))

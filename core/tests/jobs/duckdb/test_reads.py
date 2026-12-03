@@ -17,11 +17,17 @@
 
 """File reads: plain unions, the shared ingest planner compiled to SQL, dynamic paths, row indexes, quoting."""
 
+import datetime
+import logging
+import zoneinfo
+
 import duckdb
 
 from streamwright.core.jobs.duckdb.engine import run_job
+from streamwright.core.jobs.duckdb.plugin import JOB_ENGINE
 from streamwright.core.jobs.duckdb.reads import build_projection, read_call
 from streamwright.core.jobs.ingest import Group
+from streamwright.core.jobs.state import open_sqlite
 
 
 def _job(tmp_path, step, sql="SELECT * FROM raw"):
@@ -123,3 +129,58 @@ def test_shared_option_names_are_translated_for_duckdb_not_left_to_its_aliases()
     assert read_call("csv", ["a.csv"], {"delimiter": ";", "header": True}) == \
         "read_csv(['a.csv'], delim=';', header=true) WITH ORDINALITY"
     assert "delim='\\t'" not in read_call("tsv", ["a.tsv"], {"delimiter": "|"})
+
+
+def _day(back, zone="UTC"):
+    return (datetime.datetime.now(zoneinfo.ZoneInfo(zone)) - datetime.timedelta(days=back)).strftime("%Y%m%d")
+
+
+def test_a_days_window_reads_only_its_days_folders_and_a_missing_day_is_empty(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="streamwright.duckdb")
+    for back, value in ((0, 1), (2, 3), (5, 6)):                  # yesterday has no folder; day 5 is outside
+        _write(tmp_path, "conv/%s/feed.csv" % _day(back), "id\n%d\n" % value)
+    step = {"read": "csv", "path": "conv/{day:%Y%m%d}/*.csv", "days": {"last": 3}}
+    result = run_job(_job(tmp_path, step, "SELECT id FROM raw"))
+    assert result.exit_code == 0, result.error
+    assert _rows(tmp_path)[1] == [(1,), (3,)]
+    yesterday = datetime.datetime.strptime(_day(1), "%Y%m%d").date().isoformat()
+    assert "step raw: no file for %s (conv/%s/*.csv)" % (yesterday, _day(1)) in caplog.text
+
+
+def test_newest_folders_read_the_folders_whose_names_sort_last(tmp_path):
+    for folder, value in (("20250101", 1), ("20261126", 2), ("20261128", 3), ("tmp", 9)):
+        _write(tmp_path, "conv/%s/feed.csv" % folder, "id\n%d\n" % value)
+    step = {"read": "csv", "path": "conv/{folder}/*.csv", "folders": {"newest": 2, "match": r"\d{8}"}}
+    assert run_job(_job(tmp_path, step, "SELECT id FROM raw")).exit_code == 0
+    assert _rows(tmp_path)[1] == [(2,), (3,)]
+
+
+def test_on_missing_skip_leaves_out_a_path_that_matches_nothing_and_error_is_the_default(tmp_path, caplog):
+    _write(tmp_path, "a.csv", "id\n1\n")
+    step = {"read": "csv", "path": "nope/*.csv"}
+    failed = run_job(_job(tmp_path, step))
+    assert failed.exit_code == 1 and "No files found" in failed.error     # a plain read fails, as before
+    assert run_job(_job(tmp_path, dict(step, on_missing="skip"))).exit_code == 0
+    assert _rows(tmp_path) == (["filename"], [])
+    assert "no file matches 'nope/*.csv'; skipping it (on_missing: skip)" in caplog.text
+    planned = dict(step, columns=[{"header": "id", "canonical": "id", "type": "int"}])
+    assert run_job(_job(tmp_path, planned)).exit_code == 0                # a planned read skips it, as before
+    failed = run_job(_job(tmp_path, dict(planned, on_missing="error")))
+    assert failed.exit_code == 1 and "no file matches 'nope/*.csv' (on_missing: error)" in failed.error
+
+
+def test_runtime_timezone_sets_today_the_sql_session_and_the_paths_dates(tmp_path):
+    zone = "Pacific/Kiritimati"                                      # UTC+14: often a day ahead of UTC
+    _write(tmp_path, "conv/%s/feed.csv" % _day(0, zone), "id\n1\n")
+    job = _job(tmp_path, {"read": "csv", "path": "conv/{today:%Y%m%d}/*.csv"},
+               "SELECT id, current_date::VARCHAR AS sql_day, '{{ config.day }}' AS config_day FROM raw")
+    job["spec"] = {"config": {"day": {"type": "date", "default": "today"}}}
+    job["runtime"]["timezone"] = zone
+    result = run_job(job)
+    assert result.exit_code == 0, result.error
+    today = datetime.datetime.now(zoneinfo.ZoneInfo(zone)).date().isoformat()
+    assert _rows(tmp_path)[1] == [(1, today, today)]
+    batch = open_sqlite(str(tmp_path / "state.db")).find_batches(job_name="reads", limit=1)[0]
+    assert batch["manifest"]["timezone"] == zone
+    job["runtime"]["timezone"] = "Mars/Base"
+    assert any("unknown time zone 'Mars/Base'" in issue.message for issue in JOB_ENGINE.validate_job(job).issues)

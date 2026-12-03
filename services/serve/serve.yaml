@@ -14,12 +14,13 @@
 # * limitations under the License.
 # **************************************************************************/
 
-# streamwright serve: the Google Ads example jobs (../google_ads/jobs) as a REST API, for local use.
+# streamwright serve: the Google Ads example jobs (../../examples/google_ads/jobs) as a REST API, for local use. The
+# service is here; each network's job entries are in networks/ (one file per network, `include`d).
 #
 #   export SW_KEY_OPS_SHA256=$(echo -n "$API_KEY" | shasum -a 256 | cut -d' ' -f1)   # the key itself stays out
 #   export STREAMWRIGHT_SECRET_DEVELOPER_TOKEN=... STREAMWRIGHT_SECRET_CLIENT_ID=...   # the jobs' secrets (worker)
-#   streamwright serve examples/serve/serve.yaml          # http://127.0.0.1:8080/docs: Swagger UI
-#   streamwright worker examples/serve/serve.yaml --processes 4
+#   streamwright serve services/serve/serve.yaml          # http://127.0.0.1:8080/docs: Swagger UI
+#   streamwright worker services/serve/serve.yaml --processes 4
 #
 #   curl -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" -H "Idempotency-Key: upload-0001" \
 #        -d '{"set": {"customer_id": "1234567890"}, "input": [...]}' \
@@ -30,9 +31,13 @@
 # cannot pick another. On a loopback bind the run queue is queue.db beside this file; another address needs
 # `state: {url: ...}` (a network database such as Postgres) and keeps `auth`.
 
+kind: serve
 bind: 127.0.0.1:8080
 docs: {enabled: true}
 metrics: {enabled: true}                  # Prometheus text at /metrics, for an authenticated caller
+# cors: {origins: ["http://localhost:3000"]}   # a browser UI on these origins may call the API
+
+response: {inline_rows: 10000, ttl: 1h}   # response outputs: the most rows one returns; how long a run keeps them
 
 auth:
   api_keys:
@@ -40,26 +45,4 @@ auth:
       sha256_env: SW_KEY_OPS_SHA256       # SHA-256 (hex) of the key, from the environment
       claims: {manager_id: "1234567890"}  # the manager account this key acts through
 
-jobs:
-  # reads and creates that may queue behind each other
-  google_ads.conversion_actions.create: &write
-    manifest: ../google_ads/jobs/conversion_actions/create.yaml
-    principals: [ops]
-    set:
-      login_customer_id: {from_claim: manager_id}     # never from the request body
-    server_options: {apply_state_migrations: true}
-    limits: {concurrency: 2, rate: {requests: 60, per: 1m}, timeout: 10m, wait_seconds: 60}
-    on_busy: reject                                   # one run per account at once: 409 for another
-
-  google_ads.campaigns.create:
-    <<: *write
-    manifest: ../google_ads/jobs/campaigns/create.yaml
-
-  google_ads.campaigns.update:
-    <<: *write
-    manifest: ../google_ads/jobs/campaigns/update.yaml
-
-  google_ads.conversions.upload:
-    <<: *write
-    manifest: ../google_ads/jobs/conversions/upload.yaml
-    payload: {max_bytes: 5MB}                         # up to the job's spec.input max_rows per request
+include: [networks/*.yaml]                # the job entries, one file per network

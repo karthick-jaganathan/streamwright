@@ -27,13 +27,16 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from streamwright.core.jobs.state.conditions import REQUEST_FIELDS, condition_sql
 from streamwright.core.jobs.state.protocol import StateError
 from streamwright.core.jobs.state.sql import SqlBase, json_text, json_value
 
-__all__ = ["ACTIVE_REQUEST_STATUSES", "REQUEST_STATUSES", "RateLimitedError", "RequestOperations", "new_run_id"]
+__all__ = ["ACTIVE_REQUEST_STATUSES", "REQUEST_SORTS", "REQUEST_STATUSES", "RateLimitedError", "RequestOperations",
+           "new_run_id"]
 
 REQUEST_STATUSES = ("queued", "running", "succeeded", "failed")
 ACTIVE_REQUEST_STATUSES = ("queued", "running")
+REQUEST_SORTS = ("created_at", "job_name", "principal", "status", "run_id")      # what list_requests sorts by
 _COLUMNS = ("run_id, job_name, principal, idempotency_key, body_sha256, scope_key, status, inputs, payload, "
             "request_id, attempts, worker_id, claim_expires_at, result, error_code, error_message, started_at, "
             "finished_at, created_at, updated_at")
@@ -134,10 +137,11 @@ class RequestOperations(SqlBase):
         found = self._run(lambda conn: self._requests(conn, "run_id = ?", (run_id,)))
         return found[0] if found else None
 
-    def list_requests(self, *, job_name: str | None = None, principal: str | None = None,
-                      statuses: Sequence[str] = (), limit: int = 50) -> list[dict[str, Any]]:
-        """Runs, newest first, narrowed to a job, a caller and statuses."""
-        where, args = ["1 = 1"], []
+    def _request_filter(self, job_name: str | None, principal: str | None, statuses: Sequence[str],
+                        since: Any, until: Any, *, conditions: Sequence[Any] = ()) -> tuple[str, list[Any]]:
+        """The WHERE of runs narrowed to a job, a caller, statuses, created_at in [since, until) and `conditions`."""
+        where, args = condition_sql(conditions, REQUEST_FIELDS)
+        where.insert(0, "1 = 1")
         for column, value in (("job_name", job_name), ("principal", principal)):
             if value is not None:
                 where.append("%s = ?" % column)
@@ -145,8 +149,28 @@ class RequestOperations(SqlBase):
         if statuses:
             where.append("status IN (%s)" % self._marks(statuses))
             args.extend(statuses)
-        return self._run(lambda conn: self._requests(conn, " AND ".join(where), (*args, int(limit)),
-                                                     " ORDER BY created_at DESC, run_id DESC LIMIT ?"))
+        for operator, when in ((">=", since), ("<", until)):
+            if when is not None:
+                where.append("created_at %s ?" % operator)
+                args.append(self._dialect.timestamp_parameter(when))
+        return " AND ".join(where), args
+
+    def list_requests(self, *, job_name: str | None = None, principal: str | None = None,
+                      statuses: Sequence[str] = (), limit: int = 50, since: Any = None, until: Any = None,
+                      sort: str = "created_at", descending: bool = True,
+                      conditions: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        """
+        Runs narrowed to a job, a caller, statuses, when they were made ([since, until): aware datetimes) and
+        `conditions` (on REQUEST_FIELDS), sorted by `sort` (REQUEST_SORTS: text in any case; newest first by default,
+        and among equals).
+        """
+        if sort not in REQUEST_SORTS:
+            raise ValueError("sort: one of %s" % ", ".join(REQUEST_SORTS))
+        where, args = self._request_filter(job_name, principal, statuses, since, until, conditions=conditions)
+        key = sort if sort == "created_at" else "LOWER(%s)" % sort       # every dialect orders text alike
+        return self._run(lambda conn: self._requests(conn, where, (*args, int(limit)), " ORDER BY %s %s, "
+                                                     "created_at DESC, run_id DESC LIMIT ?" % (
+                                                         key, "DESC" if descending else "ASC")))
 
     def active_request(self, job_name: str, scope_key: str) -> dict[str, Any] | None:
         """The oldest queued or running run of the job's scope, or None."""
@@ -155,10 +179,10 @@ class RequestOperations(SqlBase):
             " ORDER BY created_at, run_id LIMIT 1"))
         return found[0] if found else None
 
-    def count_requests(self, statuses: Sequence[str], job_name: str | None = None) -> int:
-        where, args = "status IN (%s)" % self._marks(statuses), list(statuses)
-        if job_name is not None:
-            where, args = where + " AND job_name = ?", [*args, job_name]
+    def count_requests(self, statuses: Sequence[str], job_name: str | None = None, *, since: Any = None,
+                       until: Any = None, conditions: Sequence[Any] = ()) -> int:
+        """The runs list_requests would list without a limit."""
+        where, args = self._request_filter(job_name, None, statuses, since, until, conditions=conditions)
         return int(self._run(lambda conn: self._x(conn, "SELECT COUNT(*) FROM {sw_requests} WHERE " + where,
                                                   args).fetchone()[0]))
 
@@ -246,6 +270,34 @@ class RequestOperations(SqlBase):
                     ("succeeded" if succeeded else "failed", None if result is None else json_text(result),
                      error_code, error_message, run_id))
             return True
+
+        return self._run(work)
+
+    def expire_responses(self, job_name: str, until: Any, since: Any = None) -> int:
+        """
+        Clears the response rows (result.responses.*.rows) of a job's runs that ended before `until` (and at or after
+        `since`, when given; aware datetimes): each response keeps its counts and says `expired`. Returns how many runs
+        it changed.
+        """
+        where = "job_name = ? AND " + _ENDED + " AND result IS NOT NULL AND finished_at < ?"
+        args = [job_name, self._dialect.timestamp_parameter(until)]
+        if since is not None:
+            where += " AND finished_at >= ?"
+            args.append(self._dialect.timestamp_parameter(since))
+
+        def work(conn):
+            changed = 0
+            for run in self._requests(conn, where, args):
+                responses = (run["result"] or {}).get("responses") if isinstance(run["result"], dict) else None
+                if not isinstance(responses, dict) or not any((entry or {}).get("rows") for entry in
+                                                              responses.values()):
+                    continue
+                result = dict(run["result"], responses={name: dict(entry, rows=[], expired=True)
+                                                        for name, entry in responses.items()})
+                self._x(conn, "UPDATE {sw_requests} SET result = {json}, updated_at = {now} WHERE run_id = ?",
+                        (json_text(result), run["run_id"]))
+                changed += 1
+            return changed
 
         return self._run(work)
 

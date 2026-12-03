@@ -17,6 +17,7 @@
 
 """An offline stand-in for an object store (ObjectStorage) and a recorder of its calls (Listener)."""
 
+import datetime
 import fnmatch
 import os
 import socket
@@ -120,7 +121,7 @@ class _Recorder:
     """
     A Reader's DuckDB connection: a real one, except that extension and secret statements are recorded, not run, globs
     over URLs list ObjectStorage.objects, and reads of URLs read their local files (on a connection without the
-    Reader's limits: the Reader's own allows URLs only).
+    Reader's limits: the Reader's own allows URLs only); a read_blob listing gives each object's size and time.
     """
 
     def __init__(self, real, storage):
@@ -151,6 +152,12 @@ class _Recorder:
             if storage.unsorted:
                 urls = list(reversed(urls)) + urls[:1]
             return _Result([(url,) for url in urls])
+        if "FROM read_blob(?)" in sql:
+            self._fail("GLOB")
+            storage.listed.append(parameters[0])
+            return _Result([(url, os.path.getsize(path), datetime.datetime.fromtimestamp(os.path.getmtime(path),
+                                                                                         datetime.UTC))
+                            for url, path in sorted(storage.objects.items()) if _glob_match(url, parameters[0])])
         first = parameters[0] if parameters else None
         if isinstance(first, list) and first and is_url(first[0]):
             self._fail("READ")

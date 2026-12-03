@@ -25,13 +25,18 @@ import datetime
 import logging
 import re
 import time
+import urllib.error
 from types import MappingProxyType
 
+from streamwright.core.http_service.errors import RequestError
+from streamwright.core.jobs.duckdb.adapter import AdapterError
 from streamwright.core.jobs.duckdb.engine import validate_job
+from streamwright.core.jobs.duckdb.writers.response import DEFAULT_MAX_ROWS
 from streamwright.core.jobs.state.requests import RateLimitedError
 from streamwright.core.serve.config import ServiceError
-from streamwright.core.serve.envelope import RequestError, read_envelope, scope_key
-from streamwright.core.serve.rules import served_job
+from streamwright.core.serve.downloads import AwsCredentials, media_type, open_download, presign_s3
+from streamwright.core.serve.envelope import read_envelope, scope_key
+from streamwright.core.serve.rules import response_outputs, served_job
 
 __all__ = ["IDEMPOTENCY_KEY", "MAX_QUEUED", "Service"]
 
@@ -53,6 +58,7 @@ class Service:
 
     def __init__(self, config, store, *, clock=time.monotonic):
         self.config, self.store, self._clock = config, store, clock
+        self.aws = AwsCredentials()
         jobs, problems = {}, []
         for name, entry in config.jobs.items():
             served, found, warnings = served_job(entry)
@@ -95,14 +101,23 @@ class Service:
         return min(rows, int(served.input["max_bytes"])) + _ENVELOPE_BYTES
 
     def describe(self, served):
-        """A job as the caller sees it: what it may set and whether it takes rows."""
+        """
+        A job as the caller sees it: its description, what it may set, whether it takes rows, the response outputs
+        it returns and the outputs it offers to download.
+        """
         settable = {name: {key: value for key, value in (served.config[name] or {}).items()
                            if key in ("type", "items", "required", "default", "description", "enum", "pattern",
                                       "minimum", "maximum", "max_length")}
                     for name in sorted(served.settable)}
-        return {"name": served.entry.name, "set": settable, "takes_input": served.input is not None,
+        return {"name": served.entry.name, "description": served.job.get("description"), "set": settable,
+                "takes_input": served.input is not None,
                 "input_columns": sorted((served.input or {}).get("columns") or ()),
-                "idempotency_key": "required" if served.applies else "optional"}
+                "idempotency_key": "required" if served.applies else "optional",
+                "responses": [{"name": output["name"], "description": output.get("description"),
+                               "max_rows": output.get("max_rows", DEFAULT_MAX_ROWS)}
+                              for _, output in response_outputs(served.job)],
+                "downloads": [{"name": name, "format": target.format, "via": served.entry.downloads.via}
+                              for name, target in sorted(served.downloads.items())]}
 
     # --- the commands -----------------------------------------------------------------------------------------
 
@@ -199,9 +214,127 @@ class Service:
         return {"valid": report.valid, "plan": report.plan, "issues": [_issue(issue) for issue in report.problems]}
 
     def status(self, name, principal, limit=20):
-        """`duckdb status`: the caller's latest runs of the job."""
+        """`duckdb status`: the caller's latest runs of the job (their response rows and download links left out)."""
         self.job(name, principal)
-        return [view(run) for run in self.store.list_requests(job_name=name, principal=principal.id, limit=limit)]
+        return [self.show(run, detail=False)
+                for run in self.store.list_requests(job_name=name, principal=principal.id, limit=limit)]
+
+    # --- responses and downloads ------------------------------------------------------------------------------
+
+    def show(self, run, *, detail=True, now=None):
+        """
+        A run as its caller sees it (`view`): its response rows until the job's response.ttl, then `expired`; its
+        downloads as the job's entry offers them (a pre-signed URL made now, serve's stream route, or the location)
+        until downloads.available_for. `detail` False (a list of runs): neither rows nor links.
+        """
+        shown = view(run)
+        result = shown.get("result")
+        if not isinstance(result, dict) or not (result.get("responses") or result.get("downloads")):
+            return shown
+        served = self.jobs.get(run["job_name"])
+        now = now or datetime.datetime.now(datetime.UTC)
+        ended = _moment(run["finished_at"])
+        result = dict(result)
+        if result.get("responses"):
+            expired = served is None or _past(ended, served.entry.response_ttl_seconds, now)
+            result["responses"] = {name: _response(entry, expired, detail)
+                                   for name, entry in result["responses"].items()}
+        if result.get("downloads") and run["status"] != "succeeded":
+            del result["downloads"]                   # a failed run offers no file
+        elif result.get("downloads"):
+            result["downloads"] = self._downloads(run, served, result["downloads"], ended=ended, now=now,
+                                                  detail=detail)
+        shown["result"] = result
+        return shown
+
+    def _downloads(self, run, served, downloads, *, ended, now, detail):
+        entry = served.entry.downloads if served is not None else None
+        shown = {}
+        for name, found in sorted(downloads.items()):
+            target = served.downloads.get(name) if served is not None else None
+            if entry is None or target is None:
+                continue                          # no longer offered
+            expired = _past(ended, entry.available_seconds, now)
+            files = found.get("files") or []
+            item = {"format": target.format, "compression": target.compression_of(files[0]["location"])
+                    if files else None, "rows": found.get("rows"), "files": []}
+            if expired:
+                item["expired"] = True
+            for index, file in enumerate(files):
+                part = {"name": file["location"].rstrip("/").rsplit("/", 1)[-1],
+                        **({"bytes": file["bytes"]} if "bytes" in file else {})}
+                if detail and not expired:
+                    part.update(self._link(run, name, index, file["location"], target=target, entry=entry, now=now))
+                item["files"].append(part)
+            shown[name] = item
+        return shown
+
+    def _link(self, run, name, index, location, *, target, entry, now):
+        if entry.via == "location":
+            return {"location": location}
+        if entry.via == "stream":
+            return {"url": "/v1/runs/%s/downloads/%s/%d" % (run["run_id"], name, index)}
+        credentials = self.aws.current()
+        if credentials is None:
+            LOG.warning("job %s: serve has no AWS credentials to sign the files of output %s", run["job_name"], name)
+            return {"error": "unavailable: the operator's log has the details"}
+        return {"url": presign_s3(location, target.s3, credentials, entry.expires_seconds, now),
+                "expires_at": _iso(now + datetime.timedelta(seconds=entry.expires_seconds))}
+
+    def download(self, run_id, output, part, principal, now=None):
+        """
+        (chunks, size, media type, file name) of one file of a run's download output (`via: stream`); 404 for what
+        the caller cannot see, 410 once the files are no longer offered or are gone.
+        """
+        run = self.run_state(run_id, principal)
+        served = self.jobs.get(run["job_name"])
+        entry = served.entry.downloads if served is not None else None
+        target = served.downloads.get(output) if served is not None else None
+        result = run["result"] if run["status"] == "succeeded" and isinstance(run["result"], dict) else {}
+        files = ((result.get("downloads") or {}).get(output) or {}).get("files") or []
+        if entry is None or entry.via != "stream" or target is None or not (part.isascii() and part.isdigit()) or \
+                int(part) >= len(files):
+            raise RequestError(404, "not-found", "no download %s/%s of run %r" % (output, part, run_id))
+        if _past(_moment(run["finished_at"]), entry.available_seconds, now or datetime.datetime.now(datetime.UTC)):
+            raise RequestError(410, "download-expired", "the run's files are no longer offered")
+        location = files[int(part)]["location"]
+        try:
+            chunks, size = open_download(target, location, self.aws.current() if target.s3 is not None else None)
+        except (FileNotFoundError, urllib.error.HTTPError) as exc:
+            if not isinstance(exc, urllib.error.HTTPError) or exc.code == 404:
+                LOG.warning("run %s: download %s/%s is gone: %s", run_id, output, part, exc)
+                raise RequestError(410, "download-gone", "the file is no longer there") from None
+            LOG.warning("run %s: download %s/%s cannot be read: %s", run_id, output, part, exc)
+            raise RequestError(503, "download-unavailable", "the file cannot be read now; the operator's log has the "
+                                                            "details") from None
+        except (OSError, AdapterError) as exc:
+            LOG.warning("run %s: download %s/%s cannot be read: %s", run_id, output, part, exc)
+            raise RequestError(503, "download-unavailable", "the file cannot be read now; the operator's log has the "
+                                                            "details") from None
+        return chunks, size, media_type(target, location), location.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _moment(text):
+    """A run's ISO-8601 time as an aware datetime (None when missing)."""
+    if not text:
+        return None
+    moment = datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    return moment if moment.tzinfo else moment.replace(tzinfo=datetime.UTC)
+
+
+def _past(ended, seconds, now):
+    """Whether `seconds` have passed since the run ended (an unknown end: yes)."""
+    return ended is None or now >= ended + datetime.timedelta(seconds=seconds)
+
+
+def _iso(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _response(entry, expired, detail):
+    if expired:
+        return dict(entry, rows=[], expired=True)
+    return entry if detail else {key: value for key, value in entry.items() if key != "rows"}
 
 
 def view(run):

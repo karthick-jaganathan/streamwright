@@ -85,7 +85,7 @@ def metadata_routes(graph):
 def test_the_meta_ads_example_runs_end_to_end(graph, capsys, caplog, monkeypatch):
     for name, value in SECRETS.items():
         monkeypatch.setenv("STREAMWRIGHT_SECRET_" + name.upper(), value)
-    today = datetime.date.today().isoformat()
+    today = datetime.datetime.now(datetime.UTC).date().isoformat()
     graph.routes[("GET", INSIGHTS)] = two_pages(graph)
     metadata_routes(graph)
     streams = ["--stream", "ad_sets", "--stream", "campaign_insights", "--stream", "campaigns"]  # the report: below
@@ -118,7 +118,7 @@ def test_the_meta_ads_example_runs_end_to_end(graph, capsys, caplog, monkeypatch
         ("SCHEMA", "ad_sets"), ("RECORD", "ad_sets"), ("SCHEMA", "campaign_insights"),
         ("RECORD", "campaign_insights"), ("RECORD", "campaign_insights"), ("STATE", None),
         ("SCHEMA", "campaigns"), ("RECORD", "campaigns")]
-    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    yesterday = (datetime.datetime.now(datetime.UTC).date() - datetime.timedelta(days=1)).isoformat()
     assert next(m["value"] for m in messages if m["type"] == "STATE") == {
         "bookmarks": {"campaign_insights": {'{"account_id": "123"}': yesterday}}}  # the last complete day
     campaigns = graph.calls("/v26.0/act_123/campaigns")[0]["params"]
@@ -264,7 +264,7 @@ def test_network_logs_show_requests_redacted(graph, capsys, monkeypatch, sdk_log
     assert cli.main(["run", EXAMPLE, "--stream", "campaign_insights", "--set", "account_ids=123",
                      "--set", "start_date=today", *logging_options]) == 0
     err = capsys.readouterr().err
-    today = datetime.date.today().isoformat()
+    today = datetime.datetime.now(datetime.UTC).date().isoformat()
     # two API pages, logged as two pages: the SDK follows the cursor, streamwright counts and logs each page
     for number in (1, 2):
         assert "INFO streamwright.network: stream 'campaign_insights', request 'raw_campaign_insights', partition " \

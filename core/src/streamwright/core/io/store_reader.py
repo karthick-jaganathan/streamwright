@@ -32,7 +32,8 @@ from typing import Any
 
 import duckdb
 
-from streamwright.core.io.file_formats import MissingError, ReadError, file_query, option_problems
+from streamwright.core.io.file_formats import AccessError, MissingError, ReadError, file_query, option_problems
+from streamwright.core.io.listing import ListedFile, folder_names, list_local, list_store, resolve_prefix
 from streamwright.core.io.local import LocalLocation
 from streamwright.core.io.locations import FileLocation, ObjectStore, secret_parameters
 from streamwright.core.io.sandbox import ConnectError, DuckDBSandbox, decode_record, load_extension, message
@@ -124,6 +125,17 @@ class StoreReader:
     def match(self, path: str, pattern: str, recursive: bool = False) -> list[tuple[str, str]]:
         return self.location.match_files(path, pattern, recursive, self.list_files)
 
+    def listing(self, path: str) -> tuple[list[ListedFile], int]:
+        """The objects `path` names, with their size and Last-Modified, and how many were left out (io.listing)."""
+        if self.closed:
+            raise ReadError("the reader is closed")
+        return list_store(self.sandbox, self.location, path)
+
+    def folders(self, path: str) -> list[str]:
+        """The names of the folders right under `path` (a URL, or a key relative to the first root): a listing of
+        every key below it (object stores have no folders of their own)."""
+        return folder_names(resolve_prefix(self.location.resolve_path, path), self.list_files)
+
     def pages(self, location: str, file_format: str, options: Mapping[str, Any] | None = None,
               page_size: int | None = None, filename: str | None = None) -> Iterator[Page]:
         if self.closed:
@@ -168,6 +180,19 @@ class LocalReader:
 
     def match(self, path: str, pattern: str, recursive: bool = False) -> list[tuple[str, str]]:
         return self.location.match_files(path, pattern, recursive)
+
+    def listing(self, path: str) -> tuple[list[ListedFile], int]:
+        """The files `path` names, with their size and times, and how many were left out (io.listing)."""
+        return list_local(self.location, path)
+
+    def folders(self, path: str) -> list[str]:
+        """The names of the folders right under `path` (absolute, or relative to the first root): one directory read."""
+        if ".." in path.replace("\\", "/").split("/"):
+            raise AccessError("path %r may not contain '..'" % path)
+        folder = os.path.realpath(path if os.path.isabs(path) else os.path.join(self.location.roots[0], path))
+        if self.location.root_of(folder) is None:
+            raise AccessError("path %r is outside the roots files can be read from" % path)
+        return folder_names(folder)
 
     def pages(self, location: str, file_format: str, options: Mapping[str, Any] | None = None,
               page_size: int | None = None, filename: str | None = None) -> Iterator[Page]:

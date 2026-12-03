@@ -34,7 +34,7 @@ CONNECTOR_DIRS := $(READER_DIRS) $(ADS_DIRS) $(HTTP_DIRS)
 CONNECTOR_PKGS := $(addprefix streamwright-,$(subst _,-,$(notdir $(CONNECTOR_DIRS))))
 ALL_PKGS       := streamwright $(CONNECTOR_PKGS)
 
-.PHONY: help check check-contracts lint check-vendored install install-all install-core install-connectors \
+.PHONY: help check check-contracts lint typecheck check-vendored install install-all install-core install-connectors \
 	install-readers install-systemd build build-all clean clean-dist verify verify-connectors uninstall \
 	test test-all validate _show-packages
 
@@ -55,10 +55,11 @@ help:
 	@echo "  make verify-connectors               - Verify all connector installations"
 	@echo "  make test                            - Lint, then run core, reader and http tests (pytest)"
 	@echo "  make test-all                        - Lint, then run all tests including ads"
-	@echo "  make check                           - What CI checks: test, check-vendored, check-contracts, validate"
-	@echo "  make validate                        - Validate examples/ with streamwright validate --strict"
+	@echo "  make check                           - What CI checks: test, check-vendored, check-contracts, validate, typecheck"
+	@echo "  make validate                        - Validate examples/ and services/ with streamwright validate --strict"
 	@echo "  make check-contracts                 - Check G1/G2 plug-in boundaries and connector packaging"
 	@echo "  make lint                            - Check the code standards: ruff (ruff.toml) + scripts/check_code_standards.py"
+	@echo "  make typecheck                       - mypy --strict on the public SDK (streamwright.core.sdk)"
 	@echo "  make check-vendored                  - Check the companion repos' copies of check_code_standards.py are identical"
 	@echo ""
 
@@ -82,7 +83,7 @@ lint:
 
 # streamwright-spark and streamwright-mcp vendor scripts/check_code_standards.py: their copies must stay identical.
 # COMPANIONS: the folders of their checkouts (one that is missing is skipped).
-COMPANIONS ?= ../streamwright-spark ../streamwright-mcp
+COMPANIONS ?= ../streamwright-spark ../streamwright-mcp ../streamwright-console
 check-vendored:
 	@for repo in $(COMPANIONS); do \
 		copy="$$repo/scripts/check_code_standards.py"; \
@@ -185,10 +186,16 @@ test-all: lint
 	$(PYTHON) -m pytest --import-mode=importlib core/tests connectors -q
 
 validate:
-	$(PYTHON) -m streamwright.core.cli validate --strict examples
+	$(PYTHON) -m streamwright.core.cli validate --strict examples services
 
 # The gates CI runs (the companion repos are skipped when they are not checked out beside this one)
-check: test check-vendored check-contracts validate
+# The typed public SDK (docs/design/connector-contract.md section 7); its testing helpers are fakes, left untyped
+MYPY ?= $(PYTHON) -m mypy
+typecheck:
+	cd core/src && $(MYPY) --strict --namespace-packages --explicit-package-bases --follow-imports=silent \
+		--exclude 'streamwright/core/sdk/testing/' -p streamwright.core.sdk
+
+check: test check-vendored check-contracts validate typecheck
 
 _show-packages:
 	@echo "Installed StreamWright packages:"

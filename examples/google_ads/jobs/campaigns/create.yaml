@@ -15,13 +15,15 @@
 # **************************************************************************/
 
 # Creates Google Ads campaigns from a list (given with --input); a campaign whose name the account already has is
-# left alone and logged. Each campaign needs its own (non-shared) budget: give its resource name.
+# left alone and logged. Each campaign needs its own (non-shared) budget: give its resource name. The `campaigns`
+# response says, per campaign of the list, what happened: created (its resource name), failed (Google's reason) or
+# skipped (the existing one); `--response FILE` writes it, and over HTTP it is the run's result.responses.
 #
 #   mkdir -p examples/google_ads/.streamwright                # once: the state folder (git-ignored)
 #   streamwright duckdb run examples/google_ads/jobs/campaigns/create.yaml \
 #     --input examples/google_ads/payloads/campaigns/create.json \
 #     --set customer_id=CUSTOMER_ID --set login_customer_id=MANAGER_ID --set validate_only=true \
-#     --secrets ~/.streamwright/google-ads-secrets.yaml --apply-state-migrations --summary
+#     --secrets ~/.streamwright/google-ads-secrets.yaml --apply-state-migrations --summary --response -
 #   # create them: drop validate_only; the output's log: logs each new campaign's resource name
 kind: DuckDBJob
 version: 1
@@ -62,6 +64,7 @@ connections:
     client_secret: "{{ secrets.client_secret }}"
     refresh_token: "{{ secrets.refresh_token }}"
     login_customer_id: "{{ config.login_customer_id }}"
+  caller: {provider: response}          # a response output's rows come back to the caller
 
 steps:
   # the account's campaigns, by name
@@ -128,7 +131,25 @@ outputs:
         FROM create_campaigns
       message: "campaign {name}: {status} {detail}"
 
+  # after the rows were sent: each campaign of the input with what happened to it (create_campaigns is the apply
+  # output's results: the rows sent and each one's `outcome`)
+  - name: campaigns
+    connection: caller
+    description: each campaign of the list, created (its resource name), failed (why) or skipped (it existed)
+    sql: |
+      SELECT i.name,
+             CASE WHEN s.name IS NOT NULL THEN 'skipped'
+                  ELSE coalesce(c.outcome.status, 'not_sent') END                              AS status,
+             coalesce(c.outcome.result->>'$.resource_name',
+                      'customers/{{ config.customer_id }}/campaigns/' || s.id)                 AS resource_name,
+             c.outcome.error_code                                                              AS error_code,
+             c.outcome.error_message                                                           AS error_message
+      FROM input AS i
+      LEFT JOIN create_campaigns  AS c ON c."campaign.name" = i.name
+      LEFT JOIN skipped_campaigns AS s ON s.name = i.name
+      ORDER BY i.name
+
 runtime:
   state:
-    sqlite: ../../.streamwright/google_ads_campaigns_create.state.db
+    sqlite: state.db
     scope: "customer:{{ config.customer_id }}"

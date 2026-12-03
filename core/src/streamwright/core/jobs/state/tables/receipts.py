@@ -17,9 +17,16 @@
 
 """Table sw_receipts: Sink write commit receipts for idempotency and replay safety."""
 
-from sqlalchemy import BigInteger, Column, DateTime, PrimaryKeyConstraint, String, Table, Text
+from sqlalchemy import BigInteger, Column, PrimaryKeyConstraint, String, Table, Text
 
-from streamwright.core.jobs.state.tables.base import JSON_TYPE, KEY_LEN, created_at_column, metadata, updated_at_column
+from streamwright.core.jobs.state.tables.base import (
+    JSON_TYPE,
+    KEY_LEN,
+    TIMESTAMP_TYPE,
+    created_at_column,
+    metadata,
+    updated_at_column,
+)
 
 __all__ = ["sw_receipts"]
 
@@ -36,7 +43,7 @@ sw_receipts = Table(
     Column("files", JSON_TYPE, nullable=True, comment="JSON list of written file paths or storage object keys."),
     Column("details", JSON_TYPE, nullable=True,
            comment="Detailed commit metadata including table versions, merge predicates, and metrics."),
-    Column("committed_at", DateTime(timezone=True), nullable=False,
+    Column("committed_at", TIMESTAMP_TYPE, nullable=False,
            comment="Timestamp when the output write transaction was committed."),
     created_at_column(),
     updated_at_column(),

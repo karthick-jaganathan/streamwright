@@ -27,11 +27,17 @@ import signal
 import threading
 
 from streamwright.core.cli.help_format import DescriptionFormatter
-from streamwright.core.cli.log_options import add_log_options, log_setup, read_log_config
+from streamwright.core.cli.log_options import (
+    add_log_options,
+    add_run_log_options,
+    log_setup,
+    read_log_config,
+    run_log_settings,
+)
+from streamwright.core.http_service.state_store import open_state
 from streamwright.core.jobs.state import MigrationsPendingError, StateError
 from streamwright.core.runtime.logs.sql import sql_values
 from streamwright.core.serve.config import ServiceError, load_service
-from streamwright.core.serve.queue_store import open_queue
 from streamwright.core.serve.service import Service
 from streamwright.core.serve.worker import Worker, default_worker_id
 
@@ -82,6 +88,7 @@ def register_worker(subparsers):
     parser.add_argument("--processes", type=_positive, default=1, metavar="N",
                         help="runs at once in this worker, each in a process of its own (default 1)")
     _common(parser)
+    add_run_log_options(parser.add_argument_group("run log options"))
     parser.set_defaults(command_handler=cmd_worker)
 
 
@@ -89,7 +96,7 @@ def _service(args):
     """(Service, None) or (None, exit code) with the problems logged."""
     try:
         config = load_service(args.serve_yaml)
-        store = open_queue(config.state)
+        store = open_state(config.state)
         if not any(record["applied"] for record in store.migrations().show()):
             LOG.info("creating the run queue's tables in %s", store.target)     # a new queue; an older one waits
             store.initialize()                                                   # for `state migrate`
@@ -145,7 +152,7 @@ def _worker(args):
                     "config": read_log_config(args.log_config) if args.log_config else None,
                     "max_chars": args.log_max_chars}
     base = default_worker_id()
-    workers = [Worker(service.jobs, service.store, log_settings=log_settings,
+    workers = [Worker(service.jobs, service.store, log_settings=log_settings, run_logs=run_log_settings(args) or False,
                       worker_id=None if args.processes == 1 else "%s/%d" % (base, number))
                for number in range(1, args.processes + 1)]
     threads = [threading.Thread(target=worker.run, args=(stop,), name=worker.worker_id) for worker in workers[1:]]

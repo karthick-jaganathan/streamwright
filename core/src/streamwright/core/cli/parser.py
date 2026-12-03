@@ -21,8 +21,14 @@ import argparse
 
 from streamwright.core.cli.commands import jobs, state
 from streamwright.core.cli.help_format import DescriptionFormatter
-from streamwright.core.cli.jobs import JOB_HELP, JOB_OPTION, add_job_arguments
-from streamwright.core.cli.log_options import add_log_options, key_value
+from streamwright.core.cli.jobs import (
+    JOB_HELP,
+    JOB_OPTION,
+    add_apply_migrations_argument,
+    add_job_arguments,
+    add_lookup_exec_argument,
+)
+from streamwright.core.cli.log_options import add_log_options, add_run_log_options, key_value
 from streamwright.core.config.inputs import SECRET_ENV_PREFIX
 from streamwright.core.runtime import logs, plugins
 from streamwright.core.validation import engine
@@ -91,10 +97,12 @@ def build_parser():
     run.add_argument("--secrets", metavar="FILE",
                      help="YAML/JSON file with values for spec.secrets; overrides %s<NAME> environment variables"
                           % SECRET_ENV_PREFIX)
-    run.add_argument("--state", metavar="FILE", help="state from a previous run (a JSON file) for incremental streams")
-    run.add_argument("--timezone", metavar="TZ",
-                     help="the client's IANA time zone (e.g. America/New_York) for `today` and incremental windows, "
-                          "so a daily run reads the client's local day; default: the machine's local date")
+    run.add_argument("--state", metavar="FILE",
+                     help="state from a previous run (a JSON file) for incremental streams; with runtime.state its "
+                          "streams' bookmarks replace the store's (the others keep theirs), and the store keeps where "
+                          "the run ends")
+    add_apply_migrations_argument(run)
+    add_lookup_exec_argument(run)
     run.add_argument("--stream", action="append", dest="streams", metavar="NAME",
                      help="run only this stream, or the stream of this export (repeatable; replaces the --config "
                           "file's `streams`); the streams its `from_stream` partitions come from run too, and every "
@@ -121,6 +129,7 @@ def build_parser():
                           "records read and written), the outputs written, the state's bookmarks and the error; a "
                           "bare --summary logs it instead, as one INFO line of compact JSON (event run_summary)")
     add_log_options(run)
+    add_run_log_options(run)
 
     conn = commands.add_parser("connectors",
                                help="show, list, find or install connectors (bare or NAME ...: the installed "
@@ -145,7 +154,8 @@ def build_parser():
                            "StreamWright hub; when it is unreachable, the cached catalog is used, with a warning)")
 
     validate = commands.add_parser("validate", help="check sources (schema, references, SQL) with the checks of the "
-                                                     "installed connectors and query builders, or a job manifest",
+                                                     "installed connectors and query builders, a job manifest, a "
+                                                     "serve.yaml or a console.yaml",
                                    add_help=False)
     validate.add_argument("arguments", nargs=argparse.REMAINDER)
 

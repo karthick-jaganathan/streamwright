@@ -26,7 +26,8 @@ ignored.
 | Key                                               | Meaning                                              |
 |---------------------------------------------------|------------------------------------------------------|
 | `retry {max_attempts, backoff, max_delay, codes}` | transient-error retries of calls/reads/writes        |
-| `rate_limit {requests, per}`                       | client-side throttling of calls                      |
+| `rate_limit {requests, per, shared_by}`            | client-side throttling of calls (shared_by: a run's |
+|                                                   | steps, outputs and passes with the same value share) |
 | `paginator` / `page_size`                          | HTTP paging; vendor page or batch size               |
 | `on_error: fail | skip | warn`                     | a failed partition/file/record batch or output       |
 | `timeout`                                          | per-call timeout (seconds or a duration like `30s`)  |
@@ -57,6 +58,7 @@ __all__ = [
     "check_policy",
     "classify_transient",
     "guard",
+    "shared_rate_limit",
 ]
 
 ON_ERROR = ("fail", "skip", "warn")
@@ -107,6 +109,16 @@ def _seconds(value):
     if isinstance(value, (int, float)):
         return float(value)
     return parse_duration(value).total_seconds()
+
+
+def shared_rate_limit(limit, connection):
+    """
+    A job's `rate_limit` with its `shared_by` qualified by the connection's name: the steps and outputs of one
+    connection share it (streamwright.core.net.policies.rate_limiter), two connections never do.
+    """
+    if not isinstance(limit, dict) or limit.get("shared_by") in (None, ""):
+        return limit
+    return dict(limit, shared_by="%s:%s" % (connection, limit["shared_by"]))
 
 
 @dataclass(frozen=True)

@@ -19,7 +19,9 @@
 runtime.state.scope, runtime.state.lock and the failed-job policy, shared by every engine.
 
 A run's lease is a set of tokens in sw_leases:
-  - the scope token: `scope:<scope>` (or "" without a scope), always needed: one active run per job and scope;
+  - the scope token: `scope:<scope>` (or "" without a scope), always needed: one active run per job and scope; with
+    `lease` (a coarser level than the scope, e.g. an account while each feed is a scope), `scope:<lease>` instead:
+    one active run per job and lease. A run holds its tokens for all its passes (streamwright.core.jobs.run_leases);
   - `lock.token` (without `each`): a fixed token, also needed;
   - with `each: "{{ config.NAME }}"`: one token per item of that input (`token` rendered with `{{ <as> }}` set to
     the item); they exclude each other across the job's scopes (leases are per job name), and are the only
@@ -36,10 +38,11 @@ from streamwright.core.config.inputs import InputError, parse_duration
 from streamwright.core.jobs.fields import Field
 from streamwright.core.jobs.state.tables.base import KEY_LEN
 
-__all__ = ["DEFAULT_FAILED_JOB_POLICY", "DEFAULT_MAX_JOB_ATTEMPTS", "FAILED_JOB_POLICIES", "MAX_KEY_LENGTH",
-           "MAX_SCOPE_LENGTH", "SCOPE_PREFIX", "STATE_FIELDS", "FailedJobPolicy", "LockPlan", "applies_migrations",
-           "batch_tokens", "check_key", "check_lock_source", "check_state_lock", "lock_plan", "parse_lock_timeout",
-           "resolve_failed_job_policy", "scope_token"]
+__all__ = ["DEFAULT_FAILED_JOB_POLICY", "DEFAULT_MAX_JOB_ATTEMPTS", "FAILED_JOB_POLICIES", "JOB_KEY_UNIQUE",
+           "MAX_KEY_LENGTH", "MAX_SCOPE_LENGTH", "SCOPE_PREFIX", "STATE_FIELDS", "FailedJobPolicy", "JobKeys",
+           "LockPlan", "applies_migrations", "batch_tokens", "check_key", "check_lease_source", "check_lock_source",
+           "check_state_lock", "lock_plan", "parse_lock_timeout", "resolve_failed_job_policy", "resolve_job_keys",
+           "scope_token"]
 
 SCOPE_PREFIX = "scope:"
 MAX_KEY_LENGTH = KEY_LEN        # lock tokens and job keys are key columns of the state tables
@@ -48,8 +51,10 @@ _LOCK_POLICIES = ("fail", "wait", "prune")
 FAILED_JOB_POLICIES = ("abandon", "retry", "block")
 DEFAULT_FAILED_JOB_POLICY = "abandon"
 DEFAULT_MAX_JOB_ATTEMPTS = 3
+JOB_KEY_UNIQUE = ("scope", "job")
 _EACH = re.compile(r"^\{\{\s*config\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 _SECONDS = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+_MOUSTACHE = re.compile(r"\{\{(.*?)\}\}")
 
 STATE_FIELDS = MappingProxyType({
     "apply_migrations": Field("boolean", default=False,
@@ -58,6 +63,12 @@ STATE_FIELDS = MappingProxyType({
                                           "them with `state migrate`)"),
     "job_key": Field("string", description="a batch with this key runs once per scope: a later run with it does "
                                            "nothing (e.g. daily-{{ config.day }}; --job-key overrides it)"),
+    "job_key_unique": Field("string", enum=JOB_KEY_UNIQUE, default="scope",
+                            description="where a job key is unique: scope (default), once per scope; job, once in the "
+                                        "whole job, whichever scope's run claims it first"),
+    "keep_job_keys": Field("string", description="how long the key of a completed job is kept, e.g. 90d (default: "
+                                                 "for good); `state purge` deletes the older ones, `state forget-key` "
+                                                 "one"),
     "failed_job_policy": Field("string", enum=FAILED_JOB_POLICIES, default=DEFAULT_FAILED_JOB_POLICY,
                                description="what a run does with a failed job (batch) of its scope, before new work: "
                                            "abandon (default) gives it up (status abandoned, its error kept) and "
@@ -73,6 +84,10 @@ STATE_FIELDS = MappingProxyType({
     "scope": Field("string", description="the state scope: batches, recovery, job keys, carried values, sequences "
                                          "and the outbox are kept per scope, and one run per scope is active; e.g. "
                                          "client:{{ config.client }}"),
+    "lease": Field("string", description="lock a coarser level than the scope: one run per job and lease, whose "
+                                         "fan-out passes share it, e.g. acct:{{ config.account }} while the scope is "
+                                         "acct:{{ config.account }}:feed:{{ config.feed }}; it uses only the scope's "
+                                         "inputs (default: the scope itself)"),
     "lock": Field("object", fields={
         "each": Field(("string", "array"), description="{{ config.NAME }}: a lock token per item of that list input"),
         "as": Field("string", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
@@ -80,8 +95,8 @@ STATE_FIELDS = MappingProxyType({
         "token": Field("string", description="the lock token; with each, it names {{ <as> }}, e.g. "
                                              "account:{{ item }}"),
         "policy": Field("string", enum=_LOCK_POLICIES, default="fail",
-                        description="when a token is held: fail (default), wait (up to timeout), prune (run the "
-                                    "items that are free, skip the rest)"),
+                        description="when another run holds the lease (or a token): fail (default), the run is busy; "
+                                    "wait, up to timeout first; prune, skip what is held and run the rest"),
         "timeout": Field(("number", "string"), description="policy wait: how long, in seconds or as 30s, 5m"),
     }),
 })
@@ -172,6 +187,8 @@ def check_state_lock(state):
     scope = state.get("scope")
     if scope is not None and (not isinstance(scope, str) or len(scope) > MAX_SCOPE_LENGTH):
         found.append((("scope",), "scope must be text of at most %d characters" % MAX_SCOPE_LENGTH))
+    found.extend(_lease_problems(state))
+    found.extend(_keep_problems(state))
     lock = state.get("lock")
     if lock is None:
         return found
@@ -180,18 +197,73 @@ def check_state_lock(state):
     each, token, name = lock.get("each"), lock.get("token"), lock.get("as") or "item"
     if each is not None and not (isinstance(token, str) and _token_pattern(name).search(token)):
         found.append((("lock", "token"), "with each, token must contain {{ %s }}" % name))
-    if each is None and not token:
-        found.append((("lock",), "lock needs token, or each and token"))
     if isinstance(token, str) and token.startswith(SCOPE_PREFIX):
         found.append((("lock", "token"), "lock tokens cannot start with %r (scope tokens do)" % SCOPE_PREFIX))
-    if lock.get("policy") == "prune" and each is None:
-        found.append((("lock", "policy"), "policy prune needs each (only item tokens can be pruned)"))
     if lock.get("timeout") is not None:
         try:
             parse_lock_timeout(lock["timeout"])
         except InputError as exc:
             found.append((("lock", "timeout"), str(exc)))
     return found
+
+
+def _keep_problems(state):
+    keep = state.get("keep_job_keys")
+    if keep is None or "{{" in str(keep):
+        return []
+    try:
+        parse_duration(keep)
+    except InputError as exc:
+        return [(("keep_job_keys",), str(exc))]
+    return []
+
+
+@dataclass(frozen=True)
+class JobKeys:
+    """runtime.state's job_key_unique and keep_job_keys (seconds; None: a completed job's key is kept for good)."""
+    unique: str = "scope"
+    keep: int | None = None
+
+    def key_scope(self, scope):
+        """Where a job key is unique: in the scope, or in the whole job ('')."""
+        return "" if self.unique == "job" else scope or ""
+
+
+def resolve_job_keys(job):
+    """The JobKeys of a resolved job."""
+    state = (job.get("runtime") or {}).get("state") or {}
+    keep = state.get("keep_job_keys")
+    return JobKeys(state.get("job_key_unique") or "scope",
+                   None if keep in (None, "") else int(parse_duration(keep).total_seconds()))
+
+
+def _lease_problems(state):
+    """runtime.state.lease: text, with a scope, and no lock.each (check_lease_source: its inputs, as written)."""
+    lease, scope = state.get("lease"), state.get("scope")
+    if lease is None:
+        return []
+    if not isinstance(lease, str) or not lease.strip() or len(lease) > MAX_SCOPE_LENGTH:
+        return [(("lease",), "lease must be text of at most %d characters" % MAX_SCOPE_LENGTH)]
+    if not isinstance(scope, str) or not scope:
+        return [(("lease",), "lease needs a scope (it locks a coarser level than the scope)")]
+    if isinstance(state.get("lock"), dict) and state["lock"].get("each") is not None:
+        return [(("lease",), "lease and lock.each do not go together (each item's token is the run's own)")]
+    return []
+
+
+def check_lease_source(raw):
+    """
+    Problems of runtime.state.lease as written: it may use only inputs the scope uses, so two passes with one scope
+    never hold different leases.
+    """
+    state = ((raw.get("runtime") or {}).get("state") or {}) if isinstance(raw, dict) else {}
+    lease, scope = state.get("lease"), state.get("scope")
+    if not isinstance(lease, str) or not isinstance(scope, str):
+        return []
+    named = {" ".join(name.split()) for name in _MOUSTACHE.findall(scope)}
+    extra = sorted({" ".join(name.split()) for name in _MOUSTACHE.findall(lease)} - named)
+    return ["lease uses %s, which the scope does not: two passes with one scope could hold different leases"
+            % ", ".join("{{ %s }}" % name for name in extra)] if extra else []
 
 
 def check_lock_source(raw):
@@ -224,11 +296,12 @@ class LockPlan:
     items: tuple = ()
     item_tokens: tuple[str, ...] = ()
     values: dict = field(default_factory=dict, compare=False)
+    lease: str = ""                     # runtime.state.lease: the run locks it instead of its scope
 
     @property
     def tokens(self):
-        """The tokens the run needs (never pruned)."""
-        return (scope_token(self.scope),) + ((self.token,) if self.token else ())
+        """The tokens the run needs (never pruned): its scope's (or its lease's) and the lock's."""
+        return (scope_token(self.lease or self.scope),) + ((self.token,) if self.token else ())
 
     def inputs(self, lease):
         """
@@ -261,8 +334,8 @@ def _check_tokens(tokens):
 def lock_plan(raw, job, values, *, policy=None, timeout=None, persistent=True):
     """
     The LockPlan of a job (`raw`: as written, `job`: resolved, `values`: its effective config). `policy`/`timeout`
-    override lock.policy and lock.timeout (the --state-lock-* options); they need a persistent state store, prune
-    needs each and a timeout needs wait.
+    override lock.policy and lock.timeout (the --state-lock-* options); they need a persistent state store, and a
+    timeout needs wait.
     """
     state = (job.get("runtime") or {}).get("state") or {}
     lock = state.get("lock") or {}
@@ -272,18 +345,17 @@ def lock_plan(raw, job, values, *, policy=None, timeout=None, persistent=True):
     effective = policy or lock.get("policy") or "fail"
     if effective not in _LOCK_POLICIES:
         raise InputError("unknown lock policy %r (fail, wait, prune)" % (effective,))
-    if effective == "prune" and lock.get("each") is None:
-        raise InputError("lock policy prune needs runtime.state.lock.each (only item tokens can be pruned)")
     if timeout is not None and effective != "wait":
         raise InputError("--state-lock-timeout needs lock policy wait (got %s)" % effective)
-    scope = state.get("scope") or ""
-    if not isinstance(scope, str) or len(scope) > MAX_SCOPE_LENGTH:
-        raise InputError("runtime.state.scope must render to text of at most %d characters" % MAX_SCOPE_LENGTH)
+    scope, lease = state.get("scope") or "", state.get("lease") or ""
+    for name, text in (("scope", scope), ("lease", lease)):
+        if not isinstance(text, str) or len(text) > MAX_SCOPE_LENGTH:
+            raise InputError("runtime.state.%s must render to text of at most %d characters" % (name, MAX_SCOPE_LENGTH))
     seconds = parse_lock_timeout(timeout if timeout is not None else lock.get("timeout"))
     token = lock.get("token")
     if lock.get("each") is None:
         _check_tokens([token] if token else [])
-        return LockPlan(scope, effective, seconds, token, values=dict(values))
+        return LockPlan(scope, effective, seconds, token, values=dict(values), lease=lease)
     raw_each = str((((raw.get("runtime") or {}).get("state") or {}).get("lock") or {}).get("each") or "")
     match = _EACH.match(raw_each.strip())
     if not match:
@@ -296,4 +368,4 @@ def lock_plan(raw, job, values, *, policy=None, timeout=None, persistent=True):
     if bad:
         raise InputError("lock tokens cannot start with %r: %s" % (SCOPE_PREFIX, ", ".join(bad)))
     _check_tokens(tokens)
-    return LockPlan(scope, effective, seconds, None, name, tuple(items), tuple(tokens), dict(values))
+    return LockPlan(scope, effective, seconds, None, name, tuple(items), tuple(tokens), dict(values), lease=lease)

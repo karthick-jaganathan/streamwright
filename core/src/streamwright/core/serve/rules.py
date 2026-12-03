@@ -21,16 +21,22 @@ and every input a caller may set is safe where the job uses it.
 - Settable: every spec.config input, except those `set` binds (from a claim, or a fixed value) and those with a
   `lookup:` binding (a caller value would skip the lookup, e.g. the tenant-filtered account lookup). spec.secrets is
   never settable.
-- SQL (T3): `{{ config.x }}` is spliced into SQL as text. A settable input in a step's or output's `sql`, a read
-  `query`, a call's `arguments.query` or a database lookup's `query` must be a number, boolean or date, or text (or
-  a list of text) whose `enum` or `pattern` confines it to letters, digits and _ - . : @ +.
-- Paths (T12): a settable input in a connection, a read or output `path`, `file_name`, `layout`, `table`, a call's
-  `arguments.path` / `destination`, or a lookup's `command` / `secret_id` must be a number or date, or text whose
+- SQL (T3): `{{ config.x }}` is spliced into SQL as text. A settable input in a step's or output's `sql`, an apply
+  output's `log.sql`, a read `query`, an operation's `arguments.query` or a database lookup's `query` must be a number,
+  boolean or date, or text (or a list of text) whose `enum` or `pattern` confines it to letters, digits and _ - . : @ +.
+- Responses: a response output (provider: response) returns at most the service's `response.inline_rows` rows: its
+  `max_rows` (default 1000) may not exceed them.
+- Downloads: the outputs a job entry's `downloads` lists are file outputs whose file names have {run_id}, on S3 or local
+  folders serve reads itself (serve/downloads.py).
+- Paths (T12): a settable input in a connection, a read or output `path`, `file_name`, `layout`, `table`, an
+  operation's `arguments.path` / `destination` or request `path`, or a lookup's `command` / `secret_id` must be a
+  number or date, or text whose
   `enum` or `pattern` confines it to letters, digits and _ - : @ + = , (no `/`, `\\`, `.`, `*`, `?`, `[`, `{`, `%`).
 - A pattern confines an input only when every character it can match is allowed: `.`, negated classes and `\\s` / `\\S`
   never do.
 """
 
+import os
 import re
 import string
 from dataclasses import dataclass
@@ -40,14 +46,18 @@ from types import MappingProxyType
 from typing import Any
 
 from streamwright.core.jobs.apply.rules import apply_operation
+from streamwright.core.jobs.duckdb.adapter import ResponseAdapter
 from streamwright.core.jobs.duckdb.engine import validate_job
+from streamwright.core.jobs.duckdb.writers.response import DEFAULT_MAX_ROWS
 from streamwright.core.jobs.grammar import to_internal
 from streamwright.core.jobs.inputs import declared_inputs
 from streamwright.core.jobs.manifest import JobError, load_job
 from streamwright.core.jobs.payload import declared_input
 from streamwright.core.jobs.refs import input_references
+from streamwright.core.serve.downloads import download_targets
 
-__all__ = ["PATH_CHARACTERS", "SQL_CHARACTERS", "ServedJob", "confines", "served_job", "settable_inputs"]
+__all__ = ["PATH_CHARACTERS", "SQL_CHARACTERS", "ServedJob", "confines", "response_outputs", "served_job",
+           "settable_inputs"]
 
 _WORD = frozenset(string.ascii_letters + string.digits + "_")
 SQL_CHARACTERS = _WORD | frozenset("-.:@+")
@@ -73,6 +83,7 @@ class ServedJob:
     applies: bool                                  # an output applies operations: requests need an Idempotency-Key
     secrets: frozenset                             # spec.secrets' names (never settable)
     persistent: bool                               # runtime.state keeps batches (sqlite, connection): job keys work
+    downloads: Any = MappingProxyType({})          # {output: serve.downloads.Target} of the entry's downloads
 
 
 def _characters(parsed, found):
@@ -171,12 +182,20 @@ def _regions(job):
     for where, item in _items(job):
         regions.extend(("%s.%s" % (where, key), "sql", item[key]) for key in _SQL_KEYS if key in item)
         regions.extend(("%s.%s" % (where, key), "path", item[key]) for key in _PATH_KEYS if key in item)
-        arguments = (item.get("call") or {}).get("arguments") if isinstance(item.get("call"), dict) else None
+        logs = item.get("log")
+        for index, entry in enumerate(logs if isinstance(logs, list) else [logs]):
+            if isinstance(entry, dict) and "sql" in entry:
+                at = "[%d]" % index if isinstance(logs, list) else ""
+                regions.append(("%s.log%s.sql" % (where, at), "sql", entry["sql"]))
+        operation = item.get("operation") if isinstance(item.get("operation"), dict) else {}
+        arguments = operation.get("arguments")
         if isinstance(arguments, dict):
-            regions.extend(("%s.call.arguments.%s" % (where, key), "sql", arguments[key])
+            regions.extend(("%s.operation.arguments.%s" % (where, key), "sql", arguments[key])
                            for key in _CALL_SQL if key in arguments)
-            regions.extend(("%s.call.arguments.%s" % (where, key), "path", arguments[key])
+            regions.extend(("%s.operation.arguments.%s" % (where, key), "path", arguments[key])
                            for key in _CALL_PATH if key in arguments)
+        if "path" in operation:                   # an HTTP request's path
+            regions.append(("%s.operation.path" % where, "path", operation["path"]))
     for name, lookup in ((job.get("spec") or {}).get("lookups") or {}).items():
         if isinstance(lookup, dict):
             if "query" in lookup:
@@ -202,7 +221,7 @@ _RULES = MappingProxyType({
 
 
 def _problems(entry, job, config, settable):
-    where = "jobs.%s" % entry.name
+    where = entry.where
     problems = []
     secrets = declared_inputs(job, "secrets")
     for name, (kind, _) in entry.bound.items():
@@ -218,25 +237,45 @@ def _problems(entry, job, config, settable):
             if _unsafe(config.get(name), what):
                 problems.append("%s: config input %r (settable by callers) is used in %s and %s" % (
                     where, name, region, _RULES[what].replace("%%", "%")))
+    for index, output in response_outputs(job):
+        rows = output.get("max_rows", DEFAULT_MAX_ROWS)
+        if not isinstance(rows, int) or isinstance(rows, bool):
+            problems.append("%s: outputs[%d] (%s): a served response output's max_rows is a number, not a value a "
+                            "request sets" % (where, index, output.get("name")))
+        elif rows > entry.inline_rows:
+            problems.append("%s: outputs[%d] (%s) returns up to %d rows (max_rows%s), more than response.inline_rows "
+                            "(%d): lower max_rows, or write the rows to a file output for callers to download" % (
+                                where, index, output.get("name"), rows, "" if "max_rows" in output else ", default",
+                                entry.inline_rows))
     return problems
+
+
+def response_outputs(job):
+    """[(index, output)] of the job's response outputs (to a `provider: response` connection), as written."""
+    connections = job.get("connections") or {}
+    return [(index, output) for index, output in enumerate(job.get("outputs") or ())
+            if isinstance(output, dict) and isinstance(connections.get(output.get("connection")), dict)
+            and connections[output["connection"]].get("provider") == ResponseAdapter.provider]
 
 
 def served_job(entry):
     """The ServedJob of a serve.yaml entry: (job, problems, warnings); job is None when there are problems."""
     report = validate_job(entry.manifest)
     if report.job is None or report.problems:
-        return None, ["jobs.%s: %s is not a valid job: %s" % (entry.name, entry.manifest, issue)
+        return None, ["%s: %s is not a valid job: %s" % (entry.where, entry.manifest, issue)
                       for issue in report.problems or ["unreadable"]], []
     try:
         job = load_job(entry.manifest)            # as written: the checks follow its `{{ config.* }}` references
     except JobError as exc:
-        return None, ["jobs.%s: %s" % (entry.name, exc)], []
+        return None, ["%s: %s" % (entry.where, exc)], []
     config = declared_inputs(job, "config")
     settable = settable_inputs(job, entry.bound)
     problems = _problems(entry, job, config, settable)
+    targets, found = download_targets(entry.downloads, job, os.path.dirname(entry.manifest), entry.where)
+    problems.extend(found)
     claim_bound = {name for name, (kind, _) in entry.bound.items() if kind == "claim"}
-    warnings = ["jobs.%s: lookup %r does not use an input bound from a claim (%s): it is not filtered by the "
-                "caller's tenant" % (entry.name, name, ", ".join(sorted(claim_bound)) or "none")
+    warnings = ["%s: lookup %r does not use an input bound from a claim (%s): it is not filtered by the "
+                "caller's tenant" % (entry.where, name, ", ".join(sorted(claim_bound)) or "none")
                 for name, lookup in ((job.get("spec") or {}).get("lookups") or {}).items()
                 if isinstance(lookup, dict) and lookup.get("type") == "database"
                 and not input_references(lookup, "config") & claim_bound]
@@ -246,7 +285,7 @@ def served_job(entry):
     scope = state.get("scope") if isinstance(state, dict) and isinstance(state.get("scope"), str) else None
     persistent = isinstance(state, dict) and bool(state.get("connection") or state.get("sqlite"))
     return ServedJob(entry, job, config, settable, declared_input(job), scope, _applies(job),
-                     frozenset(declared_inputs(job, "secrets")), persistent), [], warnings
+                     frozenset(declared_inputs(job, "secrets")), persistent, MappingProxyType(targets)), [], warnings
 
 
 def _applies(job):

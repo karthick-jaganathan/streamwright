@@ -51,11 +51,16 @@ APPLY_CAPABILITIES: Final = EngineCapabilities(engine="source", operation_kinds=
 
 @dataclass(frozen=True)
 class RowResult:
-    """The outcome of one row: `applied` with what the vendor returned (e.g. the new object's id), or `failed`."""
+    """
+    The outcome of one row: `applied` with what the vendor returned (e.g. the new object's id), or `failed` with the
+    vendor's error code and message and, as `details`, its other error fields (those the connector declares as
+    `error_fields`, e.g. Meta's subcode): what a job's error_rules match.
+    """
     status: str
     result: Mapping[str, Any] | None = None
     error_code: str | None = None
     error_message: str | None = None
+    details: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.status not in (APPLIED, FAILED):
@@ -66,8 +71,8 @@ class RowResult:
         return cls(APPLIED, result)
 
     @classmethod
-    def failed(cls, code: str | None, message: str) -> "RowResult":
-        return cls(FAILED, None, code, message)
+    def failed(cls, code: str | None, message: str, details: Mapping[str, Any] | None = None) -> "RowResult":
+        return cls(FAILED, None, code, message, details)
 
 
 class PartialApplyError(ConnectorError):

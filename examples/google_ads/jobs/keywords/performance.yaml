@@ -1,0 +1,102 @@
+# /*************************************************************************
+# * Copyright 2026 Karthick Jaganathan
+# *
+# * Licensed under the Apache License, Version 2.0 (the "License");
+# * you may not use this file except in compliance with the License.
+# * You may obtain a copy of the License at
+# *
+# * https://www.apache.org/licenses/LICENSE-2.0
+# *
+# * Unless required by applicable law or agreed to in writing, software
+# * distributed under the License is distributed on an "AS IS" BASIS,
+# * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# * See the License for the specific language governing permissions and
+# * limitations under the License.
+# **************************************************************************/
+
+# Daily keyword performance of an account for a date range: up to millions of rows, so the job writes them to a file
+# (one per run, named by {run_id}) and returns a one-row summary. Over HTTP, serve.yaml's `downloads` offers the file
+# to the run's caller (streamed by serve, or a pre-signed URL on S3); from the command line it is where the output
+# wrote it. `search` pages are retried one by one, so a long read survives a dropped page.
+#
+#   streamwright duckdb run examples/google_ads/jobs/keywords/performance.yaml \
+#     --set customer_id=CUSTOMER_ID --set login_customer_id=MANAGER_ID \
+#     --set start_date=2026-10-01 --set end_date=2026-10-31 \
+#     --secrets ~/.streamwright/google-ads-secrets.yaml --response - --summary
+#
+# On S3, the exports connection is e.g. {provider: s3, roots: ["s3://acme-exports/streamwright/"], region: us-east-1,
+# key_id: "{{ secrets.aws_key_id }}", secret: "{{ secrets.aws_secret }}"}, with a lifecycle rule on the prefix.
+kind: DuckDBJob
+version: 1
+name: google_ads_keywords_performance
+description: Daily keyword performance of an account for a date range, as a gzip JSON lines file to download
+
+spec:
+  config:
+    customer_id: {type: string, required: true, pattern: "^[0-9]{10}$", description: "the account (10 digits)"}
+    login_customer_id: {type: string, required: true, pattern: "^[0-9]{10}$", description: "the manager account"}
+    start_date: {type: date, required: true}
+    end_date: {type: date, required: true}
+  secrets:
+    developer_token: {type: string, required: true}
+    client_id: {type: string, required: true}
+    client_secret: {type: string, required: true}
+    refresh_token: {type: string, required: true}
+
+connections:
+  ads:
+    provider: google_ads
+    developer_token: "{{ secrets.developer_token }}"
+    client_id: "{{ secrets.client_id }}"
+    client_secret: "{{ secrets.client_secret }}"
+    refresh_token: "{{ secrets.refresh_token }}"
+    login_customer_id: "{{ config.login_customer_id }}"
+  exports: {provider: files, roots: [../../.streamwright/exports]}
+  caller: {provider: response}
+
+steps:
+  - name: keyword_days
+    connection: ads
+    operation:
+      service: GoogleAdsService
+      method: search                    # 10,000-row pages, each retried on its own
+      arguments:
+        customer_id: "{{ config.customer_id }}"
+        query:
+          gaql:
+            select: [segments.date, campaign.id, ad_group.id, ad_group_criterion.criterion_id,
+                     ad_group_criterion.keyword.text, metrics.impressions, metrics.clicks, metrics.cost_micros]
+            from: keyword_view
+            where:
+              - {field: segments.date, op: BETWEEN, type: date,
+                 value: ["{{ config.start_date }}", "{{ config.end_date }}"]}
+    sql: |
+      SELECT (record->>'$.segments.date')::DATE               AS date,
+             record->>'$.campaign.id'                          AS campaign_id,
+             record->>'$.ad_group.id'                          AS ad_group_id,
+             record->>'$.ad_group_criterion.criterion_id'      AS keyword_id,
+             record->>'$.ad_group_criterion.keyword.text'      AS keyword,
+             (record->>'$.metrics.impressions')::BIGINT        AS impressions,
+             (record->>'$.metrics.clicks')::BIGINT             AS clicks,
+             (record->>'$.metrics.cost_micros')::BIGINT / 1e6  AS cost
+      FROM records
+
+outputs:
+  - name: keywords_export                 # the download (serve.yaml: downloads.outputs)
+    connection: exports
+    step: keyword_days
+    path: google_ads/keywords
+    file_name: "{run_id}.jsonl.gz"        # one file per run; a resumed batch rewrites the same one
+    format: jsonl
+    options: {compression: gzip}
+    mode: overwrite
+  - name: summary                         # a one-row answer alongside
+    connection: caller
+    description: rows, first and last day, and total cost of the export
+    sql: |
+      SELECT count(*) AS rows, min(date) AS first_day, max(date) AS last_day, round(sum(cost), 2) AS cost
+      FROM keyword_days
+
+runtime:
+  memory_limit: 2GB                       # DuckDB spills to temp_directory beyond it
+  temp_directory: ../../.streamwright/tmp

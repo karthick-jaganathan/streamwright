@@ -20,13 +20,15 @@ What the DuckDBJob engine asks of a connection's provider (`ProviderAdapter`), a
 
 The engine never names a provider: everything provider-specific is asked of its ProviderAdapter. Connectors are bound
 to it by `definition_adapter.DefinitionDuckDBAdapter` (from their definition and their `duckdb` adapter); the
-engine-native `duckdb` catalog is built in. `loading.load_adapters` finds both. This is engine-internal: connectors
-implement the protocols of `streamwright.core.sdk.engines.duckdb`.
+engine-native `duckdb` catalog and the caller (`response`) are built in. `loading.load_adapters` finds both. This is
+engine-internal: connectors implement the protocols of `streamwright.core.sdk.engines.duckdb`.
 
   connection_fields   {key: Field}: the connection keys it accepts (besides `provider`); also its JSON schema part
   secret_keys         keys whose value must be a `{{ secrets.NAME }}` reference
   reads               {read kind: step keys}: what a step's `read:` may be, and the keys that read uses
   holds_state         it can hold the job's bookkeeping state (runtime.state.connection)
+  returns_rows        its outputs' rows come back to the caller (`returned()`), nothing is written; such an output
+                      runs again when its batch resumes
   validate()          extra connection checks (no network)
   check_read()        extra checks of a read step's keys
   configure()         per-connection setup in the session: scoped CREATE SECRET, ATTACH (writable only when an
@@ -41,9 +43,19 @@ import os
 from types import MappingProxyType
 
 from streamwright.core.jobs.duckdb.reads import quote_relation
+from streamwright.core.jobs.duckdb.writers.response import (
+    DEFAULT_MAX_ROWS,
+    RESPONSE_DESTINATION,
+    RESPONSE_TARGET,
+    add_response,
+    incomplete_response,
+    merge_responses,
+    read_response,
+)
 from streamwright.core.jobs.duckdb.writers.tables import TABLE_TARGET, write_table
 from streamwright.core.jobs.fields import Field, json_schema_of
 from streamwright.core.jobs.state import open_store
+from streamwright.core.jobs.types import WriteReceipt
 
 __all__ = [
     "BUILT_IN_ADAPTERS",
@@ -51,6 +63,7 @@ __all__ = [
     "DuckDBCatalogAdapter",
     "ProviderAdapter",
     "ReadContext",
+    "ResponseAdapter",
     "WriteContext",
     "check_location",
 ]
@@ -92,6 +105,7 @@ class ProviderAdapter:
     secret_keys = ()
     reads = MappingProxyType({})
     holds_state = False
+    returns_rows = False
     messaging = MappingProxyType({})    # {(service, method): Operation} of its consume and publish operations
 
     def describe(self):
@@ -121,6 +135,13 @@ class ProviderAdapter:
 
     def write(self, context):
         raise AdapterError("%s connections cannot be written to" % self.provider)
+
+    def returned(self, batches=None):
+        """
+        {output: response} of this run (returns_rows adapters): the rows its outputs return to the caller, of every
+        batch it processed or of `batches` (in their order).
+        """
+        return {}
 
     def open_state(self, session, name, connection, schema):
         raise AdapterError("%s connections cannot hold bookkeeping state" % self.provider)
@@ -191,4 +212,46 @@ class DuckDBCatalogAdapter(ProviderAdapter):
         return open_store(session.connection_factory(), "duckdb", schema, catalog=name)
 
 
-BUILT_IN_ADAPTERS = MappingProxyType({"duckdb": DuckDBCatalogAdapter})
+class ResponseAdapter(ProviderAdapter):
+    """
+    The caller (`provider: response`, no keys): an output's rows come back in the run's result (`responses`), at
+    most its `max_rows`, and are written nowhere. An instance serves one run; it keeps each batch's rows apart, so a
+    run reports only the batches it answers for.
+    """
+    provider = "response"
+    returns_rows = True
+
+    def __init__(self):
+        self._batches = {}                      # batch id -> {output: response}, in the order the run made them
+        self._max_rows = {}
+
+    def write_target(self, connection):
+        return RESPONSE_TARGET
+
+    def write(self, context):
+        spec = context.spec
+        total = self.respond(context.session.con, spec.name, context.source, spec.max_rows or DEFAULT_MAX_ROWS,
+                             context.batch.batch_id)
+        return WriteReceipt(spec.name, RESPONSE_DESTINATION, total)
+
+    def respond(self, con, name, relation, max_rows, batch_id):
+        """The response `name` of a batch: `relation`'s rows, up to max_rows; returns how many rows it has."""
+        rows, total = read_response(con, relation, max_rows)
+        found = {}
+        add_response(found, name, rows, total, max_rows)
+        self._batches.setdefault(batch_id, {})[name] = found[name]      # a retried write replaces it
+        self._max_rows[name] = max_rows
+        return total
+
+    def incomplete(self, name, reason, batch_id):
+        """Marks a batch's response `name` incomplete: its rows could not all be produced (`reason`)."""
+        incomplete_response(self._batches.setdefault(batch_id, {}), name, reason)
+
+    def returned(self, batches=None):
+        found = {}
+        for batch_id in self._batches if batches is None else batches:
+            merge_responses(found, self._batches.get(batch_id, {}), self._max_rows)
+        return found
+
+
+BUILT_IN_ADAPTERS = MappingProxyType({"duckdb": DuckDBCatalogAdapter, "response": ResponseAdapter})

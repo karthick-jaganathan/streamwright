@@ -111,5 +111,5 @@ outputs:
 
 runtime:
   state:
-    sqlite: ../../.streamwright/microsoft_ads_conversion_goals_create.state.db
+    sqlite: state.db
     scope: "account:{{ config.account_id }}"

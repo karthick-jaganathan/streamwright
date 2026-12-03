@@ -1,9 +1,27 @@
-# StreamWright
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://docs.streamwright.net/img/readme/logo-dark-mode.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://docs.streamwright.net/img/readme/logo.svg">
+    <img alt="StreamWright" src="https://docs.streamwright.net/img/readme/logo-tile.svg" height="92">
+  </picture>
+</div>
+<p align="center">
+  <a href="https://pypi.org/project/streamwright/"><img src="https://img.shields.io/pypi/v/streamwright.svg" alt="PyPI"></a>
+  <a href="https://pypi.org/project/streamwright/"><img src="https://img.shields.io/pypi/pyversions/streamwright.svg" alt="Python"></a>
+  <a href="https://github.com/karthick-jaganathan/streamwright/blob/master/LICENSE"><img src="https://img.shields.io/pypi/l/streamwright.svg" alt="License"></a>
+  <a href="https://docs.streamwright.net/"><img src="https://img.shields.io/badge/docs-streamwright.net-brightgreen.svg" alt="Docs"></a>
+</p>
+<p align="center">
+  <a href="https://streamwright.net">streamwright.net</a>
+  ·
+  <a href="https://docs.streamwright.net/">Documentation</a>
+  ·
+  <a href="https://docs.streamwright.net/quickstart/">Quickstart</a>
+  ·
+  <a href="https://github.com/karthick-jaganathan/streamwright">GitHub</a>
+</p>
 
-[![PyPI](https://img.shields.io/pypi/v/streamwright.svg)](https://pypi.org/project/streamwright/)
-[![Python](https://img.shields.io/pypi/pyversions/streamwright.svg)](https://pypi.org/project/streamwright/)
-[![License](https://img.shields.io/pypi/l/streamwright.svg)](https://github.com/karthick-jaganathan/streamwright/blob/master/LICENSE)
-[![Docs](https://img.shields.io/badge/docs-streamwright.net-brightgreen.svg)](https://docs.streamwright.net/)
+# StreamWright
 
 Declarative data pipelines in YAML: read from APIs, files, databases and ads platforms, shape with DuckDB SQL,
 write to files, DuckDB, DuckLake or Singer.

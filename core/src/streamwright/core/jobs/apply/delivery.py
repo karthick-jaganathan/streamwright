@@ -39,14 +39,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-from streamwright.core.config.inputs import parse_duration
-from streamwright.core.jobs.apply.errors import ApplyError, RowsRejectedError
+from streamwright.core.jobs.apply.errors import ApplyError
 from streamwright.core.jobs.apply.http_send import HttpApplySession
-from streamwright.core.jobs.apply.log import OUTPUT_LOG, OutputLog, log_outcomes
-from streamwright.core.jobs.apply.rules import REQUEST, apply_operation, is_apply_output
+from streamwright.core.jobs.apply.log import OUTPUT_LOG, OutputLog, log_outcomes, output_logs
+from streamwright.core.jobs.apply.rejections import judge, stopping, then_of
+from streamwright.core.jobs.apply.rules import REQUEST, apply_operation, is_apply_output, threshold_share
 from streamwright.core.jobs.grammar import CONNECTION_HTTP_KEYS, CONNECTION_POLICY_KEYS
+from streamwright.core.jobs.policy import shared_rate_limit
 from streamwright.core.jobs.types import ERROR_TEXT_LIMIT
-from streamwright.core.net.policies import RateLimiter
+from streamwright.core.net.policies import rate_limiter
 from streamwright.core.runtime import source_connectors
 from streamwright.core.runtime.apply import (
     ACTION_COLUMN,
@@ -61,6 +62,7 @@ from streamwright.core.runtime.apply import (
 from streamwright.core.runtime.components import declared_auth
 from streamwright.core.runtime.connector_types import ConnectorContext, ConnectorError
 from streamwright.core.runtime.contract_validation import check_arguments, resolve_arguments, resolve_values
+from streamwright.core.runtime.error_rules import ErrorRule, classify, parse_rules
 from streamwright.core.runtime.logs.lines import fields, milliseconds, thousands
 from streamwright.core.runtime.templates import render
 
@@ -82,14 +84,33 @@ class ApplyCall:
     allow_remove: bool = False
     retry: Mapping[str, Any] | None = None
     rate_limit: Mapping[str, Any] | None = None
-    log: OutputLog | None = None                  # its `log:`: the results of the rows a run sends
+    logs: tuple[OutputLog, ...] = ()             # its `log:` (one or a list): the results of the rows a run sends
     request: bool = False                         # its operation is a request (`http.send` of a REST API connector)
+    error_threshold: int | str | None = None      # the rejected rows let through a batch may have (10, or "5%")
+    rules: tuple[ErrorRule, ...] = ()             # its error_rules, then its connector's (runtime.error_rules)
 
     def destination(self, item):
         """The outbox destination of a batch's rows: the operation and its rendered arguments (or request), pinned."""
         arguments = item.get(REQUEST if self.request else "arguments")
         return json.dumps({"operation": self.operation.name, "arguments": arguments or {}}, sort_keys=True,
                           default=str)
+
+    @property
+    def fails_on_rejects(self):
+        """Whether rejected rows can fail a batch (a retry then sends them again, the ignored ones excepted)."""
+        return (self.on_row_error == "fail" or self.error_threshold is not None
+                or any(rule.then == "fail" for rule in self.rules))
+
+    def classify(self, code, message, details):
+        """(tag, then) of a rejected row: its first matching rule, else (unclassified, on_row_error)."""
+        return classify(self.rules, self.on_row_error, code, message, details)
+
+    def over_threshold(self, passed, rows):
+        """Whether `passed` rows let through (then: continue) of `rows` (sent, less the ignored) fail the batch."""
+        if self.error_threshold is None or not passed:
+            return False
+        share = threshold_share(self.error_threshold)
+        return passed * 100 > share * rows if share is not None else passed > int(self.error_threshold)
 
 
 def apply_calls(job, declared_connections, connectors):
@@ -109,8 +130,10 @@ def apply_calls(job, declared_connections, connectors):
             int(item.get("chunk_size") or operation.max_chunk), item.get("on_row_error", "fail"),
             item.get("nulls", "error"), item.get("on_unknown", "hold"), bool(item.get("allow_remove", False)),
             item.get("retry") or (connection.get("retry") if request else None),
-            item.get("rate_limit") or (connection.get("rate_limit") if request else None), OutputLog.of(item),
-            request)
+            shared_rate_limit(item.get("rate_limit") or connection.get("rate_limit"), item["connection"]),
+            output_logs(item),
+            request, item.get("error_threshold"),
+            parse_rules(item.get("error_rules")) + parse_rules(definition.error_rules))
     return found
 
 
@@ -150,6 +173,12 @@ def _sequence_of(outcome):
     return outcome[0]
 
 
+def _paired(rows, outcomes):
+    """[(payload, outcome)] of a delivery's outcomes, in sequence order (payload None for a row not among `rows`)."""
+    sent = {row["event_sequence"]: row["payload"] for row in rows}
+    return [(sent.get(outcome[0]), outcome) for outcome in sorted(outcomes, key=_sequence_of)]
+
+
 def _log_chunk(output, number, chunks, outcomes, seconds):
     """A chunk's call: `output NAME: call 2/5: 2,000 row(s), 1,998 applied, 2 failed, 1.4 s`."""
     applied = sum(1 for outcome in outcomes if outcome[1] == APPLIED)
@@ -162,9 +191,14 @@ def _log_chunk(output, number, chunks, outcomes, seconds):
 class Applier:
     """Applies a run's apply outputs through their connectors' sessions (one per connection, opened when needed)."""
 
-    def __init__(self, calls, *, config, secrets, redact, log_row_values=True):
-        """`log_row_values` False (streamwright serve): an output's `log:` logs only its number of rows."""
+    def __init__(self, calls, *, config, secrets, redact, log_row_values=True, on_results=None):
+        """
+        `log_row_values` False (streamwright serve): an output's `log:` logs only its number of rows. `on_results`
+        (batch_id, output, [(payload, outcome)], complete) is told what each delivery sent and how each row fared;
+        `complete` is False when the delivery was cut short (the outcomes so far).
+        """
         self.calls = dict(calls)
+        self.on_results = on_results
         self.config, self.secrets, self.redact = dict(config or {}), dict(secrets or {}), redact
         self.log_row_values = log_row_values
         self._sessions = {}                                   # connection -> its open session
@@ -184,9 +218,7 @@ class Applier:
     def _context(self, call):
         """The output's context, made once per run; a non-idempotent operation gets one attempt (no retries)."""
         if call.output not in self._contexts:
-            limit = call.rate_limit
-            limiter = (RateLimiter(limit["requests"], parse_duration(str(limit["per"])).total_seconds())
-                       if limit else None)
+            limiter = rate_limiter(call.rate_limit, call.definition.name)
             retry = call.retry if call.operation.idempotent else dict(call.retry or {}, max_attempts=1)
             self._contexts[call.output] = ConnectorContext(call.definition.name, self.redact, retry=retry,
                                                            rate_limiter=limiter,
@@ -197,7 +229,7 @@ class Applier:
         """(session, context) of the call's connection (rendered, checked, opened once per run) and output."""
         if call.connection_name in self._sessions:
             return self._sessions[call.connection_name], self._context(call)
-        defaults = (*CONNECTION_HTTP_KEYS, *CONNECTION_POLICY_KEYS) if call.request else ()
+        defaults = (*CONNECTION_HTTP_KEYS, *CONNECTION_POLICY_KEYS) if call.request else ("rate_limit",)
         definition = call.definition
         source = {"auth": {key: value for key, value in call.connection.items() if key not in defaults}}
         auth = render(declared_auth(source), {"config": self.config, "secrets": self.secrets})
@@ -241,14 +273,18 @@ class Applier:
             if problem is None:
                 ready.append((row["event_sequence"], payload))
             else:
-                failed.append((row["event_sequence"], FAILED, None, *problem))
+                failed.append(self._failure(call, row["event_sequence"], *problem))
         if failed:
             state.record_event_outcomes(lease, batch_id, output, failed)
         counts, results, started = {APPLIED: 0, FAILED: len(failed)}, list(failed), time.monotonic()
         chunks = range(0, len(ready), call.chunk_size)
-        if ready:
-            session, context = self._session(call)
+        stop = stopping(failed)                                   # an error rule's then: fail stops the output
+        try:
+            if ready and stop is None:
+                session, context = self._session(call)
             for number, start in enumerate(chunks, start=1):
+                if stop is not None:
+                    break
                 began = time.monotonic()
                 outcomes = self._chunk(call, target, session=session, context=context, arguments=arguments,
                                        chunk=ready[start:start + call.chunk_size])
@@ -256,19 +292,26 @@ class Applier:
                 for outcome in outcomes:
                     counts[outcome[1]] += 1
                 _log_chunk(output, number, len(chunks), outcomes, time.monotonic() - began)
+                stop = stopping(outcomes)
+        except ApplyError as exc:
+            self._tell(batch_id, output, pending, results + list(getattr(exc, "outcomes", ())), complete=False)
+            raise
         total = self.counts.setdefault(output, {APPLIED: 0, FAILED: 0})
         for key, value in counts.items():
             total[key] += value
-        log("applied", job_id=batch_id, output=output, rows=counts[APPLIED], failed=counts[FAILED], calls=len(chunks),
+        ignored = sum(1 for outcome in results if then_of(outcome) == "ignore")
+        log("applied", job_id=batch_id, output=output, rows=counts[APPLIED], failed=counts[FAILED],
+            **({"ignored": ignored} if ignored else {}), calls=len(chunks),
             duration_ms=milliseconds(time.monotonic() - started))
-        if call.log is not None:
-            sent = {row["event_sequence"]: row["payload"] for row in pending}
-            log_outcomes(call.log, [(sent.get(outcome[0]), outcome) for outcome in sorted(results, key=_sequence_of)],
-                         row_values=self.log_row_values, redact=self.redact, constants={"batch.id": batch_id})
-        if counts[FAILED] and call.on_row_error == "fail":
-            raise RowsRejectedError("output %s of batch %s: %d row(s) were rejected (on_row_error: fail); "
-                                    "`streamwright state show --url URL %s` lists them" % (
-                                        output, batch_id, counts[FAILED], batch_id), batch_id)
+        if call.logs:
+            log_outcomes(call.logs, _paired(pending, results), row_values=self.log_row_values, redact=self.redact,
+                         constants={"batch.id": batch_id})
+        self._tell(batch_id, output, pending, results, complete=stop is None)
+        judge(call, batch_id, results, stop, unsent=len(ready) - (len(results) - len(failed)))
+
+    def _tell(self, batch_id, output, pending, results, *, complete):
+        if self.on_results is not None:
+            self.on_results(batch_id, output, _paired(pending, results), complete)
 
     def _arguments(self, call, pinned):
         """The pinned, rendered arguments as their declared types, checked like a read's (a text "false" fails)."""
@@ -287,21 +330,20 @@ class Applier:
         try:
             results = session.apply(call.operation, arguments, [payload for _, payload in chunk], context)
         except PartialApplyError as exc:
-            self._record_partial(call, target, sequences, exc)
-            raise ApplyError(self._cut_short(call, batch_id, len(chunk) - len(exc.results), exc)) from None
+            error = ApplyError(self._cut_short(call, batch_id, len(chunk) - len(exc.results), exc))
+            error.outcomes = self._record_partial(call, target, sequences, exc)
+            raise error from None
         except ConnectorError as exc:
             if exc.retryable or context.retryable(exc):
                 raise ApplyError(self._cut_short(call, batch_id, len(chunk), exc)) from None
-            text = self.redact(str(exc))[:ERROR_TEXT_LIMIT]
-            outcomes = [(number, FAILED, None, None if exc.code is None else str(exc.code), text)
-                        for number in sequences]
+            outcomes = [self._failure(call, number, exc.code, str(exc), exc.details) for number in sequences]
         except Exception as exc:
             raise ApplyError(self._cut_short(call, batch_id, len(chunk), exc)) from None
         else:
             if len(results) != len(chunk) or not all(isinstance(item, RowResult) for item in results):
                 raise ApplyError("connector %s returned %d results for %d rows: the rows stay in flight" % (
                     call.definition.name, len(results), len(chunk)))
-            outcomes = [self._outcome(number, item) for number, item in zip(sequences, results, strict=True)]
+            outcomes = [self._outcome(call, number, item) for number, item in zip(sequences, results, strict=True)]
         state.record_event_outcomes(lease, batch_id, call.output, outcomes)
         return outcomes
 
@@ -311,14 +353,29 @@ class Applier:
         if len(exc.results) >= len(sequences) or not all(isinstance(item, RowResult) for item in exc.results):
             raise ApplyError("connector %s returned %d partial results for %d rows: the rows stay in flight" % (
                 call.definition.name, len(exc.results), len(sequences)))
-        done = [self._outcome(number, item) for number, item in zip(sequences, exc.results, strict=False)]
+        done = [self._outcome(call, number, item) for number, item in zip(sequences, exc.results, strict=False)]
         if done:
             state.record_event_outcomes(lease, batch_id, call.output, done)
+        return done
 
-    def _outcome(self, number, item):
-        message = None if item.error_message is None else self.redact(item.error_message)[:ERROR_TEXT_LIMIT]
+    def _outcome(self, call, number, item):
+        if item.status == FAILED:
+            return self._failure(call, number, item.error_code, item.error_message, item.details)
         result = None if item.result is None else json.loads(self.redact(json.dumps(item.result, default=str)))
-        return number, item.status, result, item.error_code, message
+        return number, item.status, result, item.error_code, None
+
+    def _failure(self, call, number, code, message, details=None):
+        """
+        A rejected row's outcome: the vendor's code and message as sent (redacted), and as its result its tag, what it
+        does (then) and the vendor error's other fields (error), which the output's error rules matched.
+        """
+        message = None if message is None else self.redact(str(message))[:ERROR_TEXT_LIMIT]
+        code = None if code is None else str(code)
+        tag, then = call.classify(code, message, details)
+        result = {"tag": tag, "then": then}
+        if details:
+            result["error"] = json.loads(self.redact(json.dumps(dict(details), default=str)))
+        return number, FAILED, result, code, message
 
     def _cut_short(self, call, batch_id, count, exc):
         return self.redact("output %s of batch %s: a call of %d row(s) did not complete (%s: %s); the rows stay in "
@@ -346,7 +403,8 @@ class Applier:
         if len(found) != len(prepared):
             raise ApplyError("connector %s reconciled %d of %d rows" % (call.definition.name, len(found),
                                                                         len(prepared)))
-        settled = [self._outcome(row["event_sequence"], item) for (row, _), item in zip(prepared, found, strict=True)
+        settled = [self._outcome(call, row["event_sequence"], item)
+                   for (row, _), item in zip(prepared, found, strict=True)
                    if item is not None]
         if settled:
             state.record_event_outcomes(lease, batch_id, call.output, settled)

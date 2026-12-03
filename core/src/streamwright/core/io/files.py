@@ -79,6 +79,7 @@ from streamwright.core.io.store_reader import (
 from streamwright.core.jobs import naming
 from streamwright.core.jobs.duckdb.adapter import check_location
 from streamwright.core.jobs.duckdb.reads import compile_file_read, sql_value
+from streamwright.core.jobs.path_windows import read_paths
 from streamwright.core.jobs.refs import sql_literal
 from streamwright.core.jobs.types import WriteReceipt
 from streamwright.core.runtime import logs
@@ -161,7 +162,7 @@ def connector_error(connector: str, exc: BaseException) -> ConnectorError | None
     return None if code is None else ConnectorError("%s: %s" % (connector, exc), code=code)
 
 
-def _wrap_read_failure(connector: str, exc: AccessError | ReadError) -> ConnectorError:
+def _wrap_read_failure(connector: str, exc: Exception) -> ConnectorError:
     code = "ACCESS_DENIED" if isinstance(exc, AccessError) else "READ_ERROR"
     return ConnectorError("%s: %s" % (connector, exc), code=code)
 
@@ -185,17 +186,25 @@ def _report_missing(source: FileSource, path: Any, match: str | None, on_missing
 
 def _resolve(source: FileSource, reader: Any, arguments: Mapping[str, Any],
              context: ConnectorContext) -> list[tuple[str, str]]:
-    """[(location, root)] of every file the call names, each once, checked before any is read."""
-    path, match = arguments["path"], arguments.get("match")
+    """[(location, root)] of each file the call names, date windows expanded, once each, checked before any read."""
+    match = arguments.get("match")
     files: list[tuple[str, str]] = []
-    for item in list(path) if isinstance(path, (list, tuple)) else [path]:
+    try:
+        windows = read_paths(arguments, batch_ts=context.run_ts, timezone=context.timezone,
+                             list_folders=getattr(reader, "folders", None))
+    except (AccessError, ReadError, ValueError) as exc:
+        raise _wrap_read_failure(source.connector, exc) from None
+    for window in windows:
         try:
-            found = reader.resolve(item) if match is None else reader.match(item, match,
-                                                                             bool(arguments.get("recursive")))
+            found = reader.resolve(window.path) if match is None else reader.match(
+                window.path, match, bool(arguments.get("recursive")))
         except (AccessError, ReadError) as exc:
             raise _wrap_read_failure(source.connector, exc) from None
-        if not found:
-            _report_missing(source, item, match, arguments.get("on_missing") or "skip", context)
+        if not found and window.window is not None:     # a window's day, hour or folder with no file: empty
+            context.log.info("%s%s: no %s for %s (%s)", _format_where(context.where), source.connector, source.noun,
+                             window.window, window.path)
+        elif not found:
+            _report_missing(source, window.path, match, arguments.get("on_missing") or "skip", context)
         files.extend(entry for entry in found if entry[0] not in {location for location, _ in files})
     return files
 
@@ -395,7 +404,9 @@ def write_files(context: Any, arguments: Mapping[str, Any], *, locate: Callable[
     layout = (naming.parse_template(arguments["layout"], split_by, allow_slash=True, name="layout")
               if arguments.get("layout") else None)
     splits = _select_splits(con, context.source, split_by) if split_by else [((), {})]  # unsplit: one file
-    names = naming.plan_names(file_template, layout, splits, context.batch.batch_ts, context.batch.batch_id)
+    names = naming.plan_names(file_template, layout, splits, context.batch.batch_ts, context.batch.batch_id,
+                              constants={"run_id": getattr(context.batch, "run_id", "")},
+                              timezone=getattr(context.batch, "timezone", None))
     targets = {key: locate(root.rstrip("/") + "/" + relative) for key, relative in names.items()}
     _prepare(con, list(targets.values()), mode, make_folders)
     for key, values in splits:

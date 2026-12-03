@@ -20,7 +20,7 @@
 
 * `{{ config.NAME }}` / `{{ secrets.NAME }}`: inputs, substituted once by `resolve` before a job is checked or run. A
   value that is only the reference takes the input's value as it is (a list stays a list, e.g. for a query builder's
-  `IN`); inside other text the value is written as text.
+  `IN`); inside other text the value is written as text, a boolean as true or false.
 * `{{ step }}` / `{{ step.column }}`: values from an earlier step's data. In SQL fragments (table-format predicates, for
   example) they are rendered by `substitute` as escaped SQL *literals* from pinned values, never spliced as text.
   Values are pinned in the batch manifest in a type-tagged JSON form (`encode_value`) so a replay renders the same
@@ -43,6 +43,7 @@ __all__ = [
     "decode_value",
     "encode_value",
     "input_references",
+    "neutral_sql",
     "references",
     "resolve",
     "sql_list",
@@ -109,7 +110,8 @@ def resolve(job, config=None, secrets=None):
             if values.get(name) is None:
                 problems.append("%s.%s has no value" % (source, name))
                 return match.group(0)
-            return str(values[name])
+            value = values[name]
+            return ("true" if value else "false") if isinstance(value, bool) else str(value)
         return MOUSTACHE.sub(one, text)
 
     def walk(node):
@@ -218,6 +220,11 @@ def decode_value(value):
 def step_columns_used(text):
     """`[(step, column)]` for the `{{ step.column }}` references in a fragment."""
     return [m.groups() for m in (_COLUMN_REF.match(expr) for expr in references(text)) if m]
+
+
+def neutral_sql(text):
+    """SQL `text` with each `{{ ... }}` read as NULL: what tables it reads does not depend on them (plan, checks)."""
+    return MOUSTACHE.sub("NULL", text)
 
 
 def substitute(text, values, constants, limit, quote_text=quote_literal):

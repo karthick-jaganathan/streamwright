@@ -43,7 +43,6 @@ def _job(lock, scope=None):
     ({"each": "{{ config.accounts }}", "token": "account"}, "must contain {{ item }}"),
     ({"each": "{{ config.accounts }}", "as": "acct", "token": "a:{{ item }}"}, "must contain {{ acct }}"),
     ({"each": "{{ config.accounts }}", "token": "scope:{{ item }}"}, "cannot start with 'scope:'"),
-    ({"token": "report", "policy": "prune"}, "policy prune needs each"),
     ({"token": "report", "timeout": "soon"}, "invalid duration"),
 ])
 def test_bad_locks_are_rejected(lock, message):
@@ -51,9 +50,34 @@ def test_bad_locks_are_rejected(lock, message):
     assert not report.valid and any(message in issue.message for issue in report.issues), report.issues
 
 
+def test_a_lock_may_set_only_how_a_held_lease_is_met():
+    assert validate_job(_job({"policy": "wait", "timeout": "30s"})).valid
+    assert validate_job(_job({"policy": "prune"})).valid                 # a held lease: the run is skipped
+
+
 def test_a_scope_is_text_of_a_bounded_length():
     assert validate_job(_job({"token": "t"}, scope="client:{{ config.client }}")).valid
     assert not validate_job(_job({"token": "t"}, scope="x" * 200)).valid
+
+
+@pytest.mark.parametrize(("lease", "lock", "scope", "message"), [
+    ("client:{{ config.client }}", None, None, "lease needs a scope"),
+    ("acct:{{ config.accounts }}", None, "client:{{ config.client }}", "lease uses {{ config.accounts }}, which the "
+                                                                       "scope does not"),
+    ("client:{{ config.client }}", {"each": "{{ config.accounts }}", "token": "a:{{ item }}"},
+     "client:{{ config.client }}:x", "lease and lock.each do not go together"),
+    ("x" * 200, None, "client:{{ config.client }}", "lease must be text of at most"),
+])
+def test_a_lease_locks_a_coarser_level_than_its_scope(lease, lock, scope, message):
+    job = _job(lock or {"token": "t"}, scope=scope)
+    job["runtime"]["state"]["lease"] = lease
+    report = validate_job(job)
+    assert not report.valid and any(message in issue.message for issue in report.issues), report.issues
+    job = _job({"token": "t"}, scope="client:{{ config.client }}:accounts:{{ config.accounts }}")
+    job["runtime"]["state"]["lease"] = "client:{{config.client}}"                       # spacing aside
+    assert validate_job(job).valid
+    plan = lock_plan(job, {**job, "runtime": {"state": {**job["runtime"]["state"], "lease": "client:a"}}}, {})
+    assert plan.tokens == ("scope:client:a", "t")                                       # the lease's, not the scope's
 
 
 def test_the_plan_narrows_the_lock_input_to_the_admitted_items():

@@ -83,6 +83,7 @@ class OutputSpec:
     file_name: str | None = None
     layout: str | None = None
     options: Mapping[str, Any] = field(default_factory=dict)
+    max_rows: int | None = None
 
     @classmethod
     def from_mapping(cls, item):
@@ -129,7 +130,7 @@ class WriteTarget:
     """
     What one writer supports.
       name             shown in messages (e.g. "DuckDB table", "files")
-      modes            the modes it implements
+      modes            the modes it implements (none: the output takes no `mode`; a response writes nothing)
       keys             OutputSpec keys it reads (besides COMMON_OUTPUT_KEYS)
       required         {mode or "*": keys that must be set}
       replay_safe      modes whose replay after a crash neither duplicates rows nor fails
@@ -150,23 +151,28 @@ def check_output(spec, target):
         found.append(WriteRuleProblem("missing-key", "an output needs `step` or `sql`"))
     if spec.step is not None and spec.sql is not None:
         found.append(WriteRuleProblem("bad-value", "`step` and `sql` are exclusive"))
-    if spec.mode is None:
+    if not target.modes:
+        if spec.mode is not None:
+            found.append(WriteRuleProblem("unsupported-key", "%s outputs take no `mode`: nothing is written" % (
+                target.name,)))
+    elif spec.mode is None:
         found.append(WriteRuleProblem("missing-key", "`mode` is required (%s writes support: %s)" % (
             target.name, ", ".join(target.modes))))
         return found
-    if spec.mode not in target.modes:
+    elif spec.mode not in target.modes:
         found.append(WriteRuleProblem("unsupported-mode", "mode %r is not supported by %s writes (supported: %s)" % (
             spec.mode, target.name, ", ".join(target.modes))))
         return found
     readable = set(COMMON_OUTPUT_KEYS) | set(target.keys)
     for key in spec.given():
         if key not in readable:
-            found.append(WriteRuleProblem("unsupported-key", "%s writes do not use `%s`" % (target.name, key)))
+            found.append(WriteRuleProblem("unsupported-key", "%s %s do not use `%s`" % (
+                target.name, "writes" if target.modes else "outputs", key)))
     for key in tuple(target.required.get("*", ())) + tuple(target.required.get(spec.mode, ())):
         if getattr(spec, key) in (None, (), {}):
             found.append(WriteRuleProblem("missing-key", "mode %s of %s writes needs `%s`" % (
                 spec.mode, target.name, key)))
-    if spec.mode not in target.replay_safe:
+    if target.modes and spec.mode not in target.replay_safe:
         found.append(WriteRuleProblem("not-idempotent", "mode %s is not safe to replay: a retry after a crash "
                                       "between the write and its receipt %s" % (
                                           spec.mode, "fails" if spec.mode == "error" else "duplicates rows"),

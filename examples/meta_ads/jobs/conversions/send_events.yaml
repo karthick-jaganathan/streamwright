@@ -104,5 +104,5 @@ outputs:
 
 runtime:
   state:
-    sqlite: ../../.streamwright/meta_ads_conversions_send_events.state.db
+    sqlite: state.db
     scope: "pixel:{{ config.pixel_id }}"

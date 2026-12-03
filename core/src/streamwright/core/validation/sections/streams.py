@@ -111,6 +111,8 @@ class StreamsSection(SpecSection):
                 self.error("bad-value", (*path, "timeout"), "`timeout` is seconds (a positive number) or a duration "
                            "such as 30s, got %s" % describe(value), stream, "timeout")
         self.check_limits(stream, path)
+        if "runtime" in stream:
+            self.check_runtime(stream, path)
         if "partitions" in stream:
             self.check_partitions(stream["partitions"], (*path, "partitions"), stream, info)
         if "incremental" in stream:

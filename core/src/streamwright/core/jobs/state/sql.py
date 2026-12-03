@@ -24,7 +24,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from streamwright.core.jobs.state.dialects import DEFAULT_SCHEMA, Dialect, RowUpdate
-from streamwright.core.jobs.state.migrations.runner import MigrationRunner
+from streamwright.core.jobs.state.migrations.runner import STATE, MigrationRunner
 from streamwright.core.jobs.state.protocol import MigrationsPendingError, StaleLeaseError, StateError
 from streamwright.core.jobs.types import Lease
 from streamwright.core.runtime.logs.sql import STATE_SQL, log_statement
@@ -32,8 +32,6 @@ from streamwright.core.runtime.logs.sql import STATE_SQL, log_statement
 __all__ = ["LOG", "SqlBase", "json_text", "json_value"]
 
 LOG = logging.getLogger("streamwright.jobs.state")
-_TABLES = ("sw_leases", "sw_jobs", "sw_sequences", "sw_receipts", "sw_events", "sw_signatures", "sw_migrations",
-           "sw_requests")
 
 
 def json_text(value: Any) -> str:
@@ -54,7 +52,11 @@ def _size(value: Any) -> int:
     return 16
 
 class SqlBase:
-    """Table names, transactions, fencing and migrations of a SqlStateStore."""
+    """
+    Table names, transactions, fencing and migrations of a SqlStateStore. FAMILY: its tables and their migrations (the
+    job state's; a plug-in's own store, the console's, names its own).
+    """
+    FAMILY = STATE
 
     def __init__(self, connect: Any, dialect: Dialect, schema: str | None = DEFAULT_SCHEMA,
                  catalog: str | None = None, *, sleep: Any = time.sleep, target: str | None = None) -> None:
@@ -63,14 +65,29 @@ class SqlBase:
         says which database it is, without secrets, for logs and messages (default: the dialect's name).
         """
         self._connect, self._dialect, self._sleep = connect, dialect, sleep
+        self.read_only = False                    # a reader's store (the console): SQLite takes no write lock
         self.target = target or "%s database" % dialect.name
         prefix, _ = dialect.namespace(schema, catalog)
         self._schema, self._catalog = schema, catalog
         table_prefix = "" if dialect.name == "sqlite" else prefix
-        self._tokens = {name: table_prefix + name for name in _TABLES}
+        self._tokens = {name: table_prefix + name for name in self.FAMILY.tables(None)}
         self._tokens.update(now=dialect.now, json=dialect.json_parameter, bigint=dialect.bigint_parameter,
-                            expires=dialect.expires_in("?"))
+                            expires=dialect.expires_in("?"), ago=dialect.ago("?"))
         self._identity = None
+
+    @property
+    def dialect_name(self) -> str:
+        """The database: sqlite, postgres, mysql or duckdb."""
+        return self._dialect.name
+
+    def as_family(self, store_class: Any) -> Any:
+        """This database as a `store_class` (a SqlBase of another table family, e.g. the console's own tables)."""
+        found = store_class(self._connect, self._dialect, self._schema, self._catalog, sleep=self._sleep,
+                            target=self.target)
+        found.read_only = self.read_only
+        if hasattr(self, "keepalive"):
+            found.keepalive = self.keepalive
+        return found
 
     # --- plumbing -------------------------------------------------------------------------------------------
 
@@ -93,8 +110,9 @@ class SqlBase:
     def _run(self, work: Any) -> Any:
         conn = self._connect()
         try:
-            if self._dialect.begin:
-                conn.execute(self._dialect.begin)
+            begin = (self._dialect.read_begin or self._dialect.begin) if self.read_only else self._dialect.begin
+            if begin:
+                conn.execute(begin)
             result = work(conn)
             conn.commit()
         except BaseException as error:
@@ -157,6 +175,32 @@ class SqlBase:
             self._x(conn, statement, (*(value for values in chunk for value in values), *args))
         return True
 
+    def _next_sequence(self, conn: Any, job_name: str) -> int:
+        """The job's next batch number (sw_sequences.last_sequence): one more than the last, in every scope."""
+        return self._next_number(conn, job_name, "last_sequence")
+
+    def _next_epoch(self, conn: Any, job_name: str) -> int:
+        """
+        The job's next lease epoch (sw_sequences.last_epoch). Its row lock also serializes the job's lease takes, so a
+        take's checks (nested leases) see every other take committed.
+        """
+        return self._next_number(conn, job_name, "last_epoch")
+
+    def _next_number(self, conn: Any, job_name: str, column: str) -> int:
+        """One more of the job's counter `column` (last_sequence or last_epoch: one row, one row lock)."""
+        self._x(conn, "INSERT INTO {sw_sequences} (job_name, last_sequence, last_epoch, created_at, updated_at) "
+                      "VALUES (?, 0, 0, {now}, {now}) " + self._dialect.conflict_ignore(("job_name",)), (job_name,))
+        self._x(conn, "UPDATE {sw_sequences} SET %s = %s + 1, updated_at = {now} WHERE job_name = ?" % (column, column),
+                (job_name,))
+        return int(self._x(conn, "SELECT %s FROM {sw_sequences} WHERE job_name = ?" % column,
+                           (job_name,)).fetchone()[0])
+
+    def _lock_counter(self, conn: Any, job_name: str) -> None:
+        """Locks the job's counter row (no new number): every change of the job's lease rows happens under it, after
+        it, so lease changes never wait for each other in two orders."""
+        self._x(conn, "SELECT last_sequence FROM {sw_sequences} WHERE job_name = ?" + self._dialect.update_lock,
+                (job_name,)).fetchall()
+
     def _lease_rows(self, conn: Any, job_name: str, tokens: Sequence[str], lock: str = "") -> dict[str, tuple]:
         """{token: (owner, epoch, expires_at, held)} of the lease rows that exist."""
         rows = self._x(conn, "SELECT token, worker_id, epoch, expires_at, CASE WHEN expires_at > {now} THEN 1 ELSE 0 "
@@ -165,12 +209,13 @@ class SqlBase:
         return {row[0]: (row[1], int(row[2]), row[3], bool(int(row[4]))) for row in rows}
 
     def _check(self, conn: Any, lease: Lease, *, unexpired: bool = False, lock: str | None = None) -> dict:
-        """Raises StaleLeaseError unless every token of `lease` still carries its epoch (and owner)."""
+        """Raises StaleLeaseError unless every token of `lease` is still held by its owner at the token's epoch."""
         tokens = lease.tokens or ("",)
         rows = self._lease_rows(conn, lease.job_name, tokens, self._dialect.share_lock if lock is None else lock)
         for token in tokens:
             row = rows.get(token)
-            if row is None or row[1] != lease.epoch or row[0] != lease.owner_id or (unexpired and not row[3]):
+            if row is None or row[1] != lease.epoch_of(token) or row[0] != lease.owner_id or (
+                    unexpired and not row[3]):
                 raise StaleLeaseError("lease for %s (token %s, epoch %s) was taken over%s" % (
                     lease.job_name, token or "<job>", lease.epoch, " or has expired" if unexpired else ""))
         return rows
@@ -180,7 +225,7 @@ class SqlBase:
     def migrations(self) -> MigrationRunner:
         """The migration runner of this store (apply, show, check, a dry run's statements)."""
         return MigrationRunner(self._connect, self._dialect, schema=self._schema, catalog=self._catalog,
-                               target=self.target)
+                               target=self.target, read_only=self.read_only, family=self.FAMILY)
 
     def initialize(self) -> None:
         """Applies the pending migrations (idempotent; concurrent callers serialize on a migration lock)."""
@@ -191,15 +236,13 @@ class SqlBase:
         if migrate:
             self.initialize()
             return
-        pending = [record["name"] for record in self.migrations().show() if not record["applied"]]
+        pending = self.migrations().pending()
         if pending:
-            raise MigrationsPendingError(
-                "the state tables in %s need migrations: %s; apply them first with `streamwright state migrate "
-                "--url URL`, or let the run apply them: --apply-state-migrations, or runtime.state.apply_migrations: "
-                "true" % (self.target, ", ".join(pending)))
+            raise MigrationsPendingError("the %s tables in %s need migrations: %s; %s" % (
+                self.FAMILY.name, self.target, ", ".join(pending), self.FAMILY.migrate))
 
     def check_schema(self) -> bool:
-        """True when every migration is applied."""
+        """True when every migration is applied and the store has all their tables."""
         return self.migrations().check()
 
     def schema_version(self) -> int | None:

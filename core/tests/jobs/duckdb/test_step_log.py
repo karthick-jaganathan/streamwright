@@ -50,9 +50,10 @@ def test_a_steps_rows_are_logged_at_its_level_capped_with_the_rest_counted(logge
     job["steps"][0]["log"].update(level="warning", max_rows=3)
     result, lines = run(caplog)
     assert result.exit_code == 0, result.error
-    assert lines == [("WARNING", "step s: row 1 is a (logged-00000001)"),
-                     ("WARNING", "step s: row 2 is null (logged-00000001)"),
-                     ("WARNING", "step s: row 3 is *** (logged-00000001)"),       # a secret value is redacted
+    batch, = result.batches
+    assert lines == [("WARNING", "step s: row 1 is a (%s)" % batch),
+                     ("WARNING", "step s: row 2 is null (%s)" % batch),
+                     ("WARNING", "step s: row 3 is *** (%s)" % batch),             # a secret value is redacted
                      ("WARNING", "step s: ... and 1 more row(s)")]
 
 

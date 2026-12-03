@@ -17,7 +17,8 @@
 
 """
 The lookup kinds: database (a query on a SQL connection of the job), command (an argument list, never a shell),
-function (`module:function`) and aws_secretsmanager; and the per-row transforms of a database lookup (function,
+function (`module:function`), aws_secretsmanager, files (a file connection's listing: lookups.listing) and sql (a query
+over other lookups' rows: lookups.tables); and the per-row transforms of a database lookup (function,
 command with stdin, builtin decoders). A command or function, as a lookup or a transform, runs only with
 --allow-lookup-exec. Errors name the lookup, never a value.
 """
@@ -28,14 +29,16 @@ import importlib
 import json
 import logging
 import os
-import re
 import signal
 import subprocess
 import urllib.parse
 from types import MappingProxyType
 
 from streamwright.core.config.inputs import InputError, parse_duration
-from streamwright.core.jobs.lookups.extract import parse_output
+from streamwright.core.jobs.lookups.extract import LookupFailedError, parse_output
+from streamwright.core.jobs.lookups.listing import files_lookup
+from streamwright.core.jobs.lookups.tables import Rows, bind_params, sql_lookup
+from streamwright.core.jobs.state.target import describe_connection
 from streamwright.core.runtime.logs.context import log_context
 
 __all__ = [
@@ -50,16 +53,11 @@ __all__ = [
 ]
 
 LOG = logging.getLogger("streamwright.lookups")
-KINDS = ("database", "command", "function", "aws_secretsmanager")
+KINDS = ("database", "command", "function", "aws_secretsmanager", "files", "sql")
 EXEC_KINDS = frozenset({"command", "function"})
 TRANSFORM_KINDS = ("function", "command", "builtin")
 SQL_PROVIDERS = ("postgres", "mysql", "duckdb", "sqlite")
-_PARAM = re.compile(r"(\bIN\s*)?(?<![:\w]):([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 _DEFAULT_TIMEOUT = 30.0
-
-
-class LookupFailedError(RuntimeError):
-    """A lookup could not get its value (the run, or this account's pass, fails)."""
 
 
 class LookupExecNotAllowedError(InputError):
@@ -74,7 +72,8 @@ def _allowed(name, kind, context):
 def fetch(name, spec, context):
     """
     The value of lookup `name`: a row (rows: one) or a list of rows (rows: many) for a database lookup, else the
-    parsed output. `context` gives render(node), job, allow_exec and enrol(value) (masks a secret value).
+    parsed output. `context` gives render(node), job, allow_exec, enrol(value) (masks a secret value), lookup(name)
+    (another lookup's value), redact, row_values, timezone and concurrency.
     """
     kind = spec.get("type")
     if kind in EXEC_KINDS:
@@ -90,6 +89,10 @@ def fetch(name, spec, context):
         return parse_output(result, spec.get("format"))
     if kind == "aws_secretsmanager":
         return parse_output(_aws_secret(name, context.render(spec)), spec.get("format"))
+    if kind == "files":
+        return files_lookup(name, spec, context)
+    if kind == "sql":
+        return sql_lookup(name, spec, context)
     raise LookupFailedError("lookup %r: unknown type %r (%s)" % (name, kind, ", ".join(KINDS)))
 
 
@@ -155,12 +158,18 @@ def _database(name, spec, context):
             name, spec.get("connection"), ", ".join(SQL_PROVIDERS)))
     connection = context.render(connection)
     resolved = _state_url(connection, context.base_dir)
-    statement, args = _bind(spec["query"], context.render(spec.get("params")) or {})
-    conn = resolved.connect()
+    statement, args = bind_params(spec["query"], context.render(spec.get("params")) or {})
+    try:
+        conn = resolved.connect()
+    except Exception as exc:  # the driver's own error (refused, timed out, bad password): its type varies
+        raise LookupFailedError("lookup %r: cannot connect to %s: %s" % (
+            name, describe_connection(spec["connection"], connection["provider"], connection),
+            str(exc).strip().split("\n", 1)[0])) from None
     try:
         cursor = conn.execute(resolved.dialect.placeholders(statement), tuple(args))
         columns = [column[0] for column in cursor.description or ()]
-        rows = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+        rows = Rows([dict(zip(columns, row, strict=True)) for row in cursor.fetchall()],
+                    [(column, None) for column in columns])         # its columns kept, even with no row
     except Exception as exc:
         raise LookupFailedError("lookup %r: the query failed: %s: %s" % (name, type(exc).__name__, exc)) from None
     finally:
@@ -188,31 +197,14 @@ def _state_url(connection, base_dir):
     password = connection.get("password")
     auth = user + (":" + urllib.parse.quote(str(password), safe="") if password else "")
     port = ":%s" % connection["port"] if connection.get("port") else ""
-    query = "?sslmode=%s" % connection["sslmode"] if provider == "postgres" and connection.get("sslmode") else ""
+    parameters = []                                 # libpq's: sslmode, and `options` (connect_timeout, ...)
+    if provider == "postgres":
+        parameters = [("sslmode", connection["sslmode"])] if connection.get("sslmode") else []
+        parameters.extend((str(key), str(value)) for key, value in (connection.get("options") or {}).items())
+    query = "?" + urllib.parse.urlencode(parameters, quote_via=urllib.parse.quote) if parameters else ""
     scheme = "postgresql" if provider == "postgres" else "mysql"
     return url_module.resolve_state_url("%s://%s@%s%s/%s%s" % (scheme, auth, connection.get("host") or "localhost",
                                                                port, connection.get("database") or "", query))
-
-
-def _bind(query, params):
-    """
-    `:name` parameters as `?` placeholders. After IN, a list expands to (?, ?, ...) and an empty or missing one to
-    (NULL); elsewhere (e.g. `:ids IS NULL`) a list binds as its comma-joined text, an empty one as NULL.
-    """
-    args = []
-
-    def one(match):
-        value = params.get(match.group(2))
-        if match.group(1):
-            values = list(value) if isinstance(value, (list, tuple)) else [] if value is None else [value]
-            args.extend(values)
-            return match.group(1) + ("(%s)" % ", ".join("?" * len(values)) if values else "(NULL)")
-        if isinstance(value, (list, tuple)):
-            value = ",".join(map(str, value)) or None
-        args.append(value)
-        return "?"
-
-    return _PARAM.sub(one, query), args
 
 
 # --- transforms -----------------------------------------------------------------------------------------------

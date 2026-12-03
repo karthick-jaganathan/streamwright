@@ -92,8 +92,9 @@ def test_each_row_is_a_request_and_a_rejected_row_fails_alone(tmp_path, rest_api
     assert sent == [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}, {"id": 3, "name": "c"}]   # no `op` column
     assert responses.calls[0].request.headers["Authorization"] == "Bearer tok-1"
     assert responses.calls[0].request.headers["X-Client"] == "sw"
-    assert _outbox(tmp_path) == [("applied", {"id": "x-1"}, None), ("failed", None, "400"),
-                                 ("applied", {"id": "x-3"}, None)]
+    assert _outbox(tmp_path) == [("applied", {"id": "x-1"}, None),
+                                 ("failed", {"tag": "unclassified", "then": "continue", "error": {"http_status": 400}},
+                                  "400"), ("applied", {"id": "x-3"}, None)]
 
 
 @responses.activate

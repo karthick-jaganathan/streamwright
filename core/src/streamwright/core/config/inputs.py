@@ -30,7 +30,9 @@ __all__ = [
     "InputError",
     "as_date",
     "input_definition_problems",
+    "parse_age",
     "parse_duration",
+    "parse_size",
     "read_config_file",
     "read_values_file",
     "resolve_inputs",
@@ -42,6 +44,8 @@ CONFIG_FILE_SECTIONS = ("config", "streams")
 
 _DURATION = re.compile(r"^([0-9]+)([smhd])$")
 _UNIT_SECONDS = MappingProxyType({"s": 1, "m": 60, "h": 3600, "d": 86400})
+_SIZE_TEXT = re.compile(r"^([0-9]+)\s*(B|KB|MB|GB)?$", re.IGNORECASE)
+_SIZE_UNITS = MappingProxyType({"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3})
 _OFFSET = re.compile(r"^(-?[0-9]+)d$")
 _TRUE = ("true", "1", "yes", "y", "on")
 _FALSE = ("false", "0", "no", "n", "off")
@@ -58,9 +62,25 @@ def parse_duration(text):
     return datetime.timedelta(seconds=int(match.group(1)) * _UNIT_SECONDS[match.group(2)])
 
 
+def parse_age(text):
+    """An age: days as a number (30), or a duration (30d, 12h)."""
+    text = str(text).strip()
+    return datetime.timedelta(days=int(text)) if text.isdigit() else parse_duration(text)
+
+
+def parse_size(value):
+    """Bytes from an integer or text like 512KB or 5MB (1 KB = 1024 bytes)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    match = _SIZE_TEXT.match(str(value).strip())
+    if not match:
+        raise InputError("invalid size %r (expected bytes, or e.g. 512KB, 5MB)" % (value,))
+    return int(match.group(1)) * _SIZE_UNITS[(match.group(2) or "B").upper()]
+
+
 def as_date(value, today=None):
     """date, datetime, 'today', an offset such as '-30d', or an ISO date / datetime string -> datetime.date."""
-    today = today or datetime.date.today()
+    today = today or datetime.datetime.now(datetime.UTC).date()
     if isinstance(value, datetime.datetime):
         return value.date()
     if isinstance(value, datetime.date):

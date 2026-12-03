@@ -95,5 +95,10 @@ CONNECTOR = ConnectorDefinition(
     # gRPC statuses and Google Ads error names worth retrying; a stream's `retry.codes` replace them
     retry_codes=("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "ABORTED",
                  "RESOURCE_TEMPORARILY_EXHAUSTED", "INTERNAL_ERROR", "TRANSIENT_ERROR"),
+    # a rejected row's error beyond its code (the error's name) and message: what error rules may match
+    # (client.error_details); and the rule a job's own rules come before: no access fails every row alike
+    error_fields=("category", "field"),
+    error_rules=({"tag": "no_access", "match": {"category": ["authentication_error", "authorization_error"]},
+                  "then": "fail"},),
     loggers=("google.ads.googleads.client",),
 )

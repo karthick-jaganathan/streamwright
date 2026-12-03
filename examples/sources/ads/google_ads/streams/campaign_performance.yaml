@@ -45,12 +45,11 @@ transform:
         SELECT record->>'$.customer.id'                                  AS customer_id,
                record->>'$.campaign.id'                                  AS campaign_id,
                record->>'$.campaign.name'                                AS campaign_name,
-               CASE record->>'$.campaign.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS status,
+               status_name(record->>'$.campaign.status')                 AS status,
                (record->>'$.segments.date')::DATE                        AS date,
                coalesce((record->>'$.metrics.impressions')::BIGINT, 0)   AS impressions,
                coalesce((record->>'$.metrics.clicks')::BIGINT, 0)        AS clicks,
-               coalesce(round((record->>'$.metrics.cost_micros')::BIGINT * 0.000001, 2), 0) AS cost,
+               coalesce(from_micros(record->>'$.metrics.cost_micros'), 0) AS cost,
                round(clicks / nullif(impressions, 0), 6)                 AS ctr
         FROM raw_campaign_performance
 export:

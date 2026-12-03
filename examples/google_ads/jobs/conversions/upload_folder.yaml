@@ -168,6 +168,6 @@ outputs:
 runtime:
   fan_out: {over: files, as: file, concurrency: 5, on_failure: continue, on_empty: skip}
   state:
-    sqlite: ../../.streamwright/google_ads_conversions_upload_folder.state.db
+    sqlite: state.db
     scope: "customer:{{ config.customer_id }}:file:{{ config.file }}"
     job_key: "file-{{ config.modified }}"

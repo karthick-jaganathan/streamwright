@@ -41,10 +41,10 @@ import yaml
 
 from streamwright.core.config import loader as source_files
 from streamwright.core.engine import sql
-from streamwright.core.runtime import components
+from streamwright.core.runtime import components, plugins
 from streamwright.core.runtime.issues import Issue
 from streamwright.core.runtime.text import suggest
-from streamwright.core.serve.check import is_serve_config, validate_service
+from streamwright.core.service_configs import INSTALL_HINTS, service_config_of, service_kinds
 from streamwright.core.validation import schema
 from streamwright.core.validation.checker import ERROR, NON_STRICT_CODES, WARNING
 from streamwright.core.validation.job_manifests import FILE_UNIT, JOB_UNIT, validate_job_manifest, validation_units
@@ -97,7 +97,10 @@ def check_components(checker, source):
                          container, key)
         else:
             checker.error("connector-check", path, message, container, key)
-    for path, message in sql.check_source(source):
+    macros = getattr(checker, "macros", None)
+    if macros is None and source.get("macros"):
+        return                                    # its macro files are not read (check_macros said so)
+    for path, message in sql.check_source(source, macros):
         container, key = _locate(source, path)
         checker.error("sql-check", path, message, container, key)
 
@@ -133,15 +136,17 @@ def _check_kind(checker, data):
     kind = data.get("kind", checker.options.kind)
     if kind == schema.KIND:
         return True
+    kinds = (schema.KIND, *service_kinds(), *sorted(entry["name"] for entry in plugins.discover(plugins.JOB_KINDS)))
     if kind is None:
-        checker.error("missing-key", (), "missing `kind: %s` (or pass --kind %s)" % (
-            schema.KIND, schema.KIND), data)
+        checker.error("missing-key", (), "missing `kind: %s` (or pass --kind %s); every file names its kind (%s)" % (
+            schema.KIND, schema.KIND, ", ".join(kinds)), data)
         return True
     checker.check_preamble(data)
     in_file = "kind" in data
-    checker.error("unknown-kind", ("kind",) if in_file else (), "unknown kind %r%s; streamwright validate checks "
-                  "`kind: %s` configurations" % (kind, suggest(kind, (schema.KIND,)), schema.KIND),
-                  data, "kind" if in_file else None)
+    package = INSTALL_HINTS.get(kind)
+    checker.error("unknown-kind", ("kind",) if in_file else (), "kind %r is checked by %s, which is not installed: pip "
+                  "install %s" % (kind, package, package) if package else "unknown kind %r%s; streamwright validate "
+                  "checks kinds %s" % (kind, suggest(kind, kinds), ", ".join(kinds)), data, "kind" if in_file else None)
     return False
 
 
@@ -240,18 +245,17 @@ def validate_file(path, kind=None, allowed_connectors=None, source_check=None):
     text, issues = read_file(path)
     if text is None:
         return issues
-    if kind is None and _serve_config(text):
-        problems, warnings = validate_service(path)
-        return ([Issue(ERROR, "serve-config", message, path) for message in problems] +
-                [Issue(WARNING, "serve-config", message, path) for message in warnings])
+    service = _service_config(text)               # its own kind wins over --kind, as a source's does
+    if service is not None:
+        return service.validate(path, text=text)
     return validate_text(text, path, kind, allowed_connectors, source_check)
 
 
-def _serve_config(text):
+def _service_config(text):
     try:
-        return is_serve_config(yaml.safe_load(text))
+        return service_config_of(yaml.safe_load(text))
     except yaml.YAMLError:
-        return False                              # validate_text reports it
+        return None                               # validate_text reports it
 
 
 def validate_paths(paths, kind=None, allowed_connectors=None, source_check=None):
@@ -305,10 +309,13 @@ def export_schemas(directory):
 def _parser(prog="streamwright validate"):
     parser = argparse.ArgumentParser(
         prog=prog,
-        description="Validate StreamWright source configurations (`kind: source`) without running them.")
+        description="Validate StreamWright files without running them: sources (`kind: source`), serve.yaml "
+                    "(`kind: serve`, with its included files and every job it serves) and console.yaml "
+                    "(`kind: console`, with its included files). No secret is needed and nothing connects.")
     parser.add_argument("paths", nargs="*", metavar="PATH",
                         help="files or directories to validate, recursively; a source folder (source.yaml and "
-                             "streams/) is checked as one source (default: $STREAMWRIGHT_CONFIGS)")
+                             "streams/) is checked as one source, a file a serve.yaml or console.yaml includes "
+                             "through it (default: $STREAMWRIGHT_CONFIGS)")
     parser.add_argument("--kind", choices=(schema.KIND,),
                         help="kind to assume for files that do not declare `kind`")
     parser.add_argument("--allow-connector", action="append", dest="allowed_connectors", metavar="NAME",

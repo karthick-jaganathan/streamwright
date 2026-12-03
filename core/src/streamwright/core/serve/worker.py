@@ -41,11 +41,14 @@ import time
 from streamwright.core.config.inputs import InputError
 from streamwright.core.jobs.duckdb.engine import JobInvalidError, run_job
 from streamwright.core.jobs.duckdb.results import output_counts
+from streamwright.core.jobs.duckdb.writers.response import capped
 from streamwright.core.jobs.locking import MAX_KEY_LENGTH
 from streamwright.core.jobs.runner import owner_id
 from streamwright.core.runtime.logs import LogSetup, log_context
 from streamwright.core.runtime.logs.lines import fields, milliseconds
 from streamwright.core.runtime.logs.sql import sql_values
+from streamwright.core.serve.downloads import summary_files
+from streamwright.core.serve.rules import response_outputs
 
 __all__ = ["CLAIM_LOST", "CLAIM_SECONDS", "Worker", "default_worker_id", "execute_run", "job_key", "run_summary"]
 
@@ -54,18 +57,29 @@ CLAIM_SECONDS = 60
 POLL_SECONDS = 1.0
 MAX_ATTEMPTS = 10                                 # claims of a run whose job's lease another run holds
 _DEFER_SECONDS = 30
+_EXPIRE_SECONDS = 60                              # how often a worker clears response rows past their ttl
 _WATCH_SECONDS = 0.25                             # how often a running child's worker checks its claim
 _STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM})      # for the worker, not its child
 CLAIM_LOST = "claim-lost"
 
 
-def run_summary(result):
-    """What a caller is told about a finished run: its status, batches and the rows each output wrote."""
+def run_summary(result, downloads=(), inline_rows=None):
+    """
+    What a caller is told about a finished run: its status, batches, the rows each output wrote, the rows its
+    response outputs return (at most `inline_rows` each), and the files of its `downloads` outputs when it succeeded
+    (their locations, shown as serve.yaml says).
+    """
     summary = {"status": "failed" if result.exit_code else ("skipped" if result.lock_skipped else "ok"),
                "job": result.job_name, "job_ids": list(result.batches),
                "outputs": [{"name": name, **output_counts(name, rows, result.rejected, result.apply_outputs),
                             "already_committed": name in result.skipped}
                            for name, rows in sorted(result.outputs.items())]}
+    if result.responses:
+        summary["responses"] = {name: capped(entry, inline_rows) if inline_rows else entry
+                                for name, entry in result.responses.items()}
+    files = summary_files(result, downloads) if not result.exit_code else {}
+    if files:
+        summary["downloads"] = files
     if result.fan_out:
         summary.update(fan_out=result.fan_out, passes=result.passes)
     return summary
@@ -98,12 +112,20 @@ def job_key(request):
 def _options(served, request):
     options = dict(served.entry.server_options)
     return {**options, "config": dict(request["inputs"] or {}), "input_rows": request["payload"],
-            "request_id": request["request_id"], "job_key": job_key(request) if served.persistent else None,
-            "log_row_values": False}          # serve never logs row values: a step's `log:` logs its row count
+            "request_id": request["request_id"], "run_id": request["run_id"],
+            "job_key": job_key(request) if served.persistent else None,
+            "log_row_values": False,          # serve never logs row values: a step's `log:` logs its row count
+            "downloads": served.entry.downloads.outputs if served.entry.downloads else (),
+            "inline_rows": served.entry.inline_rows}
 
 
 def execute_run(manifest, options):
-    """Runs the job (in this process): (succeeded, summary, error code, error message)."""
+    """
+    Runs the job (in this process): (succeeded, summary, error code, error message). `options` are run_job's, and
+    `downloads`: the outputs whose files the summary lists.
+    """
+    options = dict(options)
+    downloads, inline_rows = options.pop("downloads", ()), options.pop("inline_rows", None)
     try:
         result = run_job(manifest, **options)
     except InputError as exc:
@@ -112,7 +134,7 @@ def execute_run(manifest, options):
         return False, None, "invalid-job", str(exc)
     except Exception as exc:                      # run_job redacts what it raises
         return False, None, "run-failed", "%s: %s" % (type(exc).__name__, exc)
-    summary = run_summary(result)
+    summary = run_summary(result, downloads, inline_rows)
     if result.exit_code:
         return False, summary, "lease-held" if result.lease_held else "run-failed", result.error or "the run failed"
     return True, summary, None, None
@@ -205,19 +227,25 @@ class Worker:
     """Claims and runs queued runs of `jobs` ({name: ServedJob}) from `store` (a SqlStateStore)."""
 
     def __init__(self, jobs, store, *, worker_id=None, claim_seconds=CLAIM_SECONDS, poll_seconds=POLL_SECONDS,
-                 execute=_in_child, log_settings=None):
+                 execute=_in_child, log_settings=None, run_logs=None):
         """
         `execute(manifest, options, timeout, log_settings, lost=event)` runs one run (default: in a child process),
-        stopping it once `lost` is set.
+        stopping it once `lost` is set. `run_logs`: run_job's (each run's own log file).
         """
         self.jobs, self.store, self.log_settings = dict(jobs), store, dict(log_settings or {})
+        self.run_logs = run_logs
         self.worker_id = worker_id or default_worker_id()
         self.claim_seconds, self.poll_seconds, self.execute = claim_seconds, poll_seconds, execute
         self.concurrency = {name: served.entry.concurrency for name, served in self.jobs.items()
                             if served.entry.concurrency}
+        self._expired_at, self._expired_until = None, {}
 
     def run_one(self):
         """Claims one run and runs it; returns its run id, or None when there was nothing to claim."""
+        with sql_values(False):                   # serve logs no row values: SQL lines keep their placeholders
+            return self._run_one()
+
+    def _run_one(self):
         request = self.store.claim_request(self.worker_id, self.claim_seconds, concurrency=self.concurrency)
         if request is None:
             return None
@@ -232,8 +260,8 @@ class Worker:
             renewal.start()
             started = time.monotonic()
             try:
-                outcome = self.execute(served.entry.manifest, _options(served, request), served.entry.timeout_seconds,
-                                       self.log_settings, lost=renewal.lost)
+                outcome = self.execute(served.entry.manifest, dict(_options(served, request), run_logs=self.run_logs),
+                                       served.entry.timeout_seconds, self.log_settings, lost=renewal.lost)
             finally:
                 renewal.stopped.set()
                 renewal.join()
@@ -274,9 +302,30 @@ class Worker:
             while not stop.is_set():
                 try:
                     ran = self.run_one()
+                    self.expire_responses()
                 except Exception as exc:          # the state store is unreachable: wait and try again
                     LOG.warning("worker %s: %s", self.worker_id, exc)
                     ran = None
                 if ran is None:
                     stop.wait(self.poll_seconds)
         LOG.info("worker %s: stopped", self.worker_id)
+
+    def expire_responses(self, now=None):
+        """
+        Clears the response rows of runs older than their job's response.ttl, at most once a minute: each pass
+        covers the runs that crossed the ttl since the last (the first pass: all).
+        """
+        now = now or datetime.datetime.now(datetime.UTC)
+        if self._expired_at is not None and (now - self._expired_at).total_seconds() < _EXPIRE_SECONDS:
+            return 0
+        self._expired_at, cleared = now, 0
+        with sql_values(False):
+            for name, served in self.jobs.items():
+                if not response_outputs(served.job):
+                    continue
+                until = now - datetime.timedelta(seconds=served.entry.response_ttl_seconds)
+                cleared += self.store.expire_responses(name, until, self._expired_until.get(name))
+                self._expired_until[name] = until
+        if cleared:
+            LOG.info("worker %s: cleared the response rows of %d run(s) past their ttl", self.worker_id, cleared)
+        return cleared

@@ -176,7 +176,7 @@ def test_a_retried_append_is_written_with_its_own_transaction_version(tmp_path, 
     resumed = run_job(job, resume_only=True)
     assert resumed.exit_code == 0 and resumed.skipped == set()        # not mistaken for the first batch's commit
     assert _table(tmp_path).to_pyarrow_table(engine="datafusion").num_rows == 4
-    assert store.get_batch("lake_job", failed.batches[0])["batch_sequence"] == 2
+    assert store.get_batch("lake_job", failed.batches[0])["batch_sequence"] == int(failed.batches[0][-8:])
 
 
 def test_scopes_commit_with_their_own_app_ids(tmp_path):

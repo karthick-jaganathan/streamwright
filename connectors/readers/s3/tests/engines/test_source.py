@@ -17,6 +17,7 @@
 
 """The s3 source adapter (streamwright run), against an offline stand-in for the store."""
 
+import datetime
 import json
 import os
 from types import MappingProxyType
@@ -112,6 +113,39 @@ def test_missing_objects_are_skipped_or_fail_as_on_missing_says(lake):
         with pytest.raises(ConnectorError) as caught:
             read(session, {"path": "none/*.csv", "on_missing": "error"})
         assert caught.value.code == "NOT_FOUND"
+    finally:
+        session.close()
+
+
+def test_newest_folders_and_date_windows_list_only_their_prefixes(storage, tmp_path):
+    for day, name in (("20261016", "Ada"), ("20261017", "Lin")):
+        write(tmp_path / "feeds" / day / "a.csv", "id,name\n1,%s\n" % name)
+    write(tmp_path / "feeds" / "archive" / "a.csv", "id,name\n9,Old\n")
+    storage.serve(tmp_path / "feeds", "s3://acme-data/in/")
+    session = open_session()
+    context = ConnectorContext(CONNECTOR.name, Redactor(()))
+    context.run_ts, context.timezone = datetime.datetime(2026, 10, 17, 12, tzinfo=datetime.UTC), "UTC"
+    try:
+        def names(arguments):
+            return [record["name"] for page in session.read(CONNECTOR.operation("object", "read"), arguments,
+                                                            context) for record in page]
+        assert names({"path": "{folder}/a.csv", "folders": {"newest": 1, "match": "[0-9]{8}"}}) == ["Lin"]
+        assert names({"path": "{folder}/a.csv", "folders": {"newest": 1}}) == ["Old"]        # names sort: archive
+        assert names({"path": "{day}/a.csv", "days": {"last": 3}}) == ["Ada", "Lin"]
+    finally:
+        session.close()
+
+
+def test_a_listing_has_each_objects_size_and_last_modified_and_leaves_out_unreadable_keys(storage, tmp_path):
+    write(tmp_path / "feeds" / "1001" / "a.csv", "id\n1\n")
+    write(tmp_path / "feeds" / "1001" / "b's.csv", "id\n2\n")
+    storage.serve(tmp_path / "feeds", "s3://acme-data/in/")
+    session = open_session()
+    try:
+        files, skipped = session.reader.listing("1001/*.csv")
+        assert [(item.path, item.size, item.modified.tzinfo is not None) for item in files] == [
+            ("s3://acme-data/in/1001/a.csv", 5, True)] and skipped == 1
+        assert session.reader.listing("2002/*.csv") == ([], 0)
     finally:
         session.close()
 

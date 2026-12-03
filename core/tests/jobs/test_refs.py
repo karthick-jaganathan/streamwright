@@ -40,6 +40,11 @@ def test_a_value_that_is_one_input_reference_keeps_the_input_type():
     assert problems == []
 
 
+def test_a_boolean_inside_text_is_written_true_or_false():
+    job = {"scope": "feed:9:validate_only:{{ config.validate_only }}", "flag": "{{ config.validate_only }}"}
+    assert resolve(job, {"validate_only": False}, {}) == ({"scope": "feed:9:validate_only:false", "flag": False}, [])
+
+
 def test_resolve_replaces_inputs_only_and_reports_missing_values_without_secrets():
     job = {"a": "{{ config.x }}-{{ secrets.s }}", "b": ["{{ step.col }}"], "{{ config.k }}": 1}
     resolved, problems = resolve(job, {"x": 1, "k": "key"}, {"s": "pw"})

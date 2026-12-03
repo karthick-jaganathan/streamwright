@@ -46,9 +46,8 @@ transform:
                record->>'$.ad_group_criterion.keyword.text'      AS keyword,
                record->>'$.ad_group_criterion.keyword.match_type' AS match_type,   -- EXACT, PHRASE, BROAD
                coalesce((record->>'$.ad_group_criterion.negative')::BOOLEAN, false) AS negative,
-               CASE record->>'$.ad_group_criterion.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS status,
-               round((record->>'$.ad_group_criterion.cpc_bid_micros')::BIGINT * 0.000001, 2) AS cpc_bid
+               status_name(record->>'$.ad_group_criterion.status') AS status,
+               from_micros(record->>'$.ad_group_criterion.cpc_bid_micros') AS cpc_bid
         FROM raw_keywords
 export:
   keywords:

@@ -19,19 +19,23 @@
 File-name and folder templates for split exports (`split_by`: one file per distinct split value combination),
 modelled on the Linux `date` command.
 
-    {today}                      -> 20261017          the batch's UTC date (default format %Y%m%d)
+    {today}                      -> 20261017          the batch's date (default format %Y%m%d)
     {today:%Y-%m-%d}             -> 2026-10-17
     {today-1d:%Y%m%d}            -> 20261016          offsets like `date -d "yesterday"`: +/-N then s m h d w
-    {now:%Y%m%dT%H%M%SZ}         -> 20261017T031500Z  the batch's UTC time
+    {now:%Y%m%dT%H%M%SZ}         -> 20261017T031500Z  the batch's time (in the job's time zone, UTC by default)
     {event_date:%Y%m%d}          -> 20261015          a split column holding a date, timestamp or ISO text
     {client_id}                  -> acme              a split column, sanitized
     {batch_id}                   -> the batch id
+    {run_id}                     -> the run that made the batch (streamwright serve: its run id; else its request id)
     {seq}                        -> 00001             the split's 5 digit number (splits ordered by their values)
     {<constant>}                 -> an engine run constant (e.g. Spark's driver_host), sanitized
 
 `today` and `now` are the *batch* time, pinned in the manifest when the batch is first received, so a replay after
-midnight renders the same names and overwrites the same objects. Formats are strftime directives, always UTC and
-English. A `-` flag drops zero padding (`%-d`), as in GNU date.
+midnight renders the same names and overwrites the same objects. Formats are strftime directives, in English and in the
+job's time zone (runtime.timezone, pinned in the batch; UTC by default): `%Z` is its abbreviation, `%z` its offset. A
+`-` flag drops zero padding (`%-d`), as in GNU date. Offsets move days on the calendar and hours in elapsed time.
+`check_format`, `render_format`, `shift` and `as_datetime` are shared with the date placeholders of read paths
+(streamwright.core.jobs.path_windows).
 
 Folders (`layout`) may contain `/` and Hive-style parts; a `file_name` may not contain a path separator. Values
 from data are reduced to [A-Za-z0-9._-]; the result may not be empty, `.` or `..`.
@@ -41,9 +45,13 @@ import datetime
 import re
 from types import MappingProxyType
 
-__all__ = ["RESERVED", "NamingError", "Template", "parse_template", "plan_names", "sanitize"]
+from streamwright.core.config.timezones import timezone_info
 
-RESERVED = frozenset(["now", "today", "batch_ts", "batch_id", "seq"])
+__all__ = ["RESERVED", "NamingError", "Template", "as_datetime", "check_format", "parse_template", "plan_names",
+           "render_format", "sanitize", "shift"]
+
+RESERVED = frozenset(["now", "today", "batch_ts", "batch_id", "run_id", "seq"])
+_RUN_ID = "run_id"
 _TIME_SOURCES = frozenset(["now", "today", "batch_ts"])
 _PLACEHOLDER = re.compile(r"\{([^{}:]*)(?::([^{}]*))?\}")
 _REF = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)((?:[+-][0-9]{1,6}[smhdw])*)$")   # "a.b": one column
@@ -61,6 +69,37 @@ _MAX_NAME = 255
 
 class NamingError(ValueError):
     pass
+
+
+def _zone_name(when):
+    """%Z: the time zone's abbreviation (UTC, IST, CET), UTC for a naive time."""
+    return (when.tzname() or "UTC") if when.tzinfo else "UTC"
+
+
+def _zone_offset(when):
+    """%z: the offset from UTC as +HHMM."""
+    offset = when.utcoffset() if when.tzinfo else None
+    minutes = int(offset.total_seconds() // 60) if offset else 0
+    return "%s%02d%02d" % ("-" if minutes < 0 else "+", abs(minutes) // 60, abs(minutes) % 60)
+
+
+def shift(when, offsets):
+    """
+    `when` moved by offsets such as `-1d`, `+2h-30m` (units s m h d w): days and weeks on the calendar (the same
+    wall-clock time), hours, minutes and seconds in elapsed time, so a daylight-saving change never skips or repeats an
+    hour; `when` for none.
+    """
+    days = seconds = 0
+    for sign, count, unit in _OFFSET.findall(offsets or ""):
+        amount = (1 if sign == "+" else -1) * int(count)
+        if unit in "dw":
+            days += amount * _OFFSET_SECONDS[unit] // _OFFSET_SECONDS["d"]
+        else:
+            seconds += amount * _OFFSET_SECONDS[unit]
+    moved = when + datetime.timedelta(days=days)
+    if seconds and moved.tzinfo is not None:
+        return (moved.astimezone(datetime.UTC) + datetime.timedelta(seconds=seconds)).astimezone(moved.tzinfo)
+    return moved + datetime.timedelta(seconds=seconds)
 
 
 def _directive(directive, when):
@@ -81,7 +120,7 @@ def _directive(directive, when):
         "a": (_DAYS[when.weekday()][:3], None), "A": (_DAYS[when.weekday()], None),
         "b": (_MONTHS[when.month - 1][:3], None), "B": (_MONTHS[when.month - 1], None),
         "p": ("AM" if when.hour < 12 else "PM", None),
-        "Z": ("UTC", None), "z": ("+0000", None),
+        "Z": (_zone_name(when), None), "z": (_zone_offset(when), None),
         "s": (str(int(when.timestamp())), None),
         "F": ("%04d-%02d-%02d" % (when.year, when.month, when.day), None),
         # no %T: it renders colons, which are unsafe in object names and Windows paths (use %H%M%S)
@@ -90,7 +129,8 @@ def _directive(directive, when):
     return table.get(directive)
 
 
-def _check_format(fmt, where):
+def check_format(fmt, where):
+    """Raises NamingError unless `fmt` is a format of supported strftime directives and safe characters."""
     if fmt == "":
         raise NamingError("%s: empty format" % where)
     for match in _DIRECTIVE.finditer(fmt):
@@ -109,7 +149,8 @@ def _check_format(fmt, where):
         raise NamingError("%s: characters not allowed in a format: %r" % (where, leftovers))
 
 
-def _render_format(fmt, when):
+def render_format(fmt, when):
+    """`when` (an aware datetime) rendered by `fmt`, with GNU `date` semantics."""
     def one(match):
         flag, directive = match.groups()
         padded, plain = _directive(directive, when)
@@ -117,7 +158,8 @@ def _render_format(fmt, when):
     return _DIRECTIVE.sub(one, fmt)
 
 
-def _as_datetime(value, where):
+def as_datetime(value, where):
+    """A date, datetime or ISO text as an aware datetime in UTC (naive values are UTC); NamingError otherwise."""
     if isinstance(value, datetime.datetime):
         when = value
     elif isinstance(value, datetime.date):
@@ -144,7 +186,7 @@ def sanitize(value):
 
 
 class _Part:
-    def __init__(self, kind, text="", name="", offset=0, fmt=None):
+    def __init__(self, kind, text="", name="", offset="", fmt=None):
         self.kind, self.text, self.name, self.offset, self.fmt = kind, text, name, offset, fmt
 
 
@@ -157,16 +199,22 @@ class _Run:
 
 
 def _format(part, when):
-    return _render_format(part.fmt or _DEFAULT_FORMAT.get(part.name, "%Y%m%d"), when)
+    return render_format(part.fmt or _DEFAULT_FORMAT.get(part.name, "%Y%m%d"), when)
 
 
 def _render_column(part, run):
     if part.name not in run.values:
         raise NamingError("split value for %r is missing" % part.name)
     value = run.values[part.name]
-    if part.fmt is None and part.offset == 0:
+    if part.fmt is None and not part.offset:
         return sanitize("" if value is None else value)
-    return _format(part, _as_datetime(value, "{%s}" % part.name) + datetime.timedelta(seconds=part.offset))
+    return _format(part, shift(as_datetime(value, "{%s}" % part.name), part.offset))
+
+
+def _render_run_id(part, run):
+    if not run.constants.get(_RUN_ID):
+        raise NamingError("{run_id} has no value: this engine does not name its runs")
+    return sanitize(run.constants[_RUN_ID])
 
 
 def _render_constant(part, run):
@@ -178,8 +226,9 @@ def _render_constant(part, run):
 _RENDERERS = MappingProxyType({
     "literal": lambda part, run: part.text,
     "batch_id": lambda part, run: sanitize(run.batch_id),
+    _RUN_ID: _render_run_id,
     "seq": lambda part, run: "%05d" % run.seq,
-    "time": lambda part, run: _format(part, run.batch_time + datetime.timedelta(seconds=part.offset)),
+    "time": lambda part, run: _format(part, shift(run.batch_time, part.offset)),
     "column": _render_column,
     "constant": _render_constant,
 })
@@ -193,9 +242,13 @@ class Template:
         self.columns = sorted({p.name for p in parts if p.kind == "column"})
         self.uses_seq = any(p.kind == "seq" for p in parts)
 
-    def render(self, values, batch_ts, batch_id="", seq=0, constants=None):
-        """`values`: split column -> value for one split; `batch_ts`: the pinned batch time (datetime or ISO text)."""
-        run = _Run(values, _as_datetime(batch_ts, "batch_ts"), batch_id, seq, constants or {})
+    def render(self, values, batch_ts, batch_id="", seq=0, constants=None, *, timezone=None):
+        """
+        `values`: split column -> value for one split; `batch_ts`: the pinned batch time (datetime or ISO text), whose
+        `today` and `now` are taken in `timezone` (a tzinfo; None: UTC). Split column values are not converted.
+        """
+        when = as_datetime(batch_ts, "batch_ts")
+        run = _Run(values, when.astimezone(timezone) if timezone else when, batch_id, seq, constants or {})
         return self._finish("".join(_RENDERERS[part.kind](part, run) for part in self.parts))
 
     def _finish(self, text):
@@ -251,36 +304,36 @@ def _placeholder(ref, fmt, split_columns, constants, *, allow_slash, name):
     if not match:
         raise NamingError("%s: expected {name}, {name:FORMAT} or {name+1d:FORMAT}" % where)
     source, offsets = match.group(1), match.group(2)
-    seconds = sum((1 if sign == "+" else -1) * int(count) * _OFFSET_SECONDS[unit]
-                  for sign, count, unit in _OFFSET.findall(offsets))
     if fmt is not None:
-        _check_format(fmt, where)
+        check_format(fmt, where)
         if "/" in fmt and not allow_slash:
             raise NamingError("%s: '/' in a format is only allowed in layout" % where)
-    if source in ("batch_id", "seq") or source in constants:
+    if source in ("batch_id", "seq", _RUN_ID) or source in constants:
         if offsets or fmt is not None:
             raise NamingError("%s takes no offset or format" % where)
-        return _Part(source if source in ("batch_id", "seq") else "constant", name=source)
+        return _Part(source if source in ("batch_id", "seq", _RUN_ID) else "constant", name=source)
     if source in _TIME_SOURCES:
-        return _Part("time", name=source, offset=seconds, fmt=fmt)
+        return _Part("time", name=source, offset=offsets or "", fmt=fmt)
     if source not in split_columns:
         raise NamingError("%s: %r is not a split_by column (split_by: %s)" % (
             where, source, ", ".join(sorted(split_columns)) or "none"))
     if offsets or fmt is not None:
-        return _Part("column", name=source, offset=seconds, fmt=fmt or "%Y%m%d")
+        return _Part("column", name=source, offset=offsets or "", fmt=fmt or "%Y%m%d")
     return _Part("column", name=source)
 
 
-def plan_names(file_template, layout_template, splits, batch_ts, batch_id, *, constants=None):
+def plan_names(file_template, layout_template, splits, batch_ts, batch_id, *, constants=None, timezone=None):
     """
     Renders every split before any write: {split key: relative path}. `splits` is [(key, values)]; they are numbered
-    1, 2, ... in key order for `{seq}`, so a replay gives every split the same number. Raises when two splits render
-    the same path (including values that only differ by sanitizing).
+    1, 2, ... in key order for `{seq}`, so a replay gives every split the same number. `timezone`: the job's (an IANA
+    name; UTC by default). Raises when two splits render the same path (including values that only differ by
+    sanitizing).
     """
-    names, seen = {}, {}
+    names, seen, timezone = {}, {}, timezone_info(timezone)
     for seq, (key, values) in enumerate(sorted(splits, key=lambda item: tuple(str(v) for v in item[0])), start=1):
-        folder = layout_template.render(values, batch_ts, batch_id, seq, constants) if layout_template else ""
-        base = file_template.render(values, batch_ts, batch_id, seq, constants)
+        folder = (layout_template.render(values, batch_ts, batch_id, seq, constants, timezone=timezone)
+                  if layout_template else "")
+        base = file_template.render(values, batch_ts, batch_id, seq, constants, timezone=timezone)
         path = folder + "/" + base if folder else base
         if len(path) > 1000:
             raise NamingError("rendered path is too long for split %r" % (key,))

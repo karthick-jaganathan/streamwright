@@ -101,17 +101,19 @@ def _job(tmp_path, **changes):
 def test_drain_consumes_in_batches_writes_publishes_and_acks(tmp_path, bus):
     result = engine.run_job(_job(tmp_path), mode="drain", max_messages=2)
     assert result.exit_code == 0, result.error
-    assert result.batches == ["bus_job-00000001", "bus_job-00000002", "bus_job-00000003"]
+    first = int(result.batches[0][-8:])
+    assert result.batches == ["bus_job-%08d" % n for n in range(first, first + 3)]       # numbered in a row
     assert result.outputs == {"rows": 5}
     assert bus.acked == ["m1", "m2", "m3", "m4", "m5"] and bus.closed
     assert [(dest, key, [e["rows"] for e in events]) for dest, key, events in bus.published] == [
-        ("orders.done", "bus_job:bus_job-0000000%d:done" % n, [rows]) for n, rows in ((1, 2), (2, 2), (3, 1))]
+        ("orders.done", "bus_job:%s:done" % batch, [rows])
+        for batch, rows in zip(result.batches, (2, 2, 1), strict=True)]
     with duckdb.connect(str(tmp_path / "w.db"), read_only=True) as con:
         assert con.execute("SELECT count(*), min(source), max(order_id) FROM orders").fetchall() == [(5, "test", 5)]
 
 
 def test_once_takes_one_batch_and_follow_needs_a_consumer(tmp_path, bus):
-    assert engine.run_job(_job(tmp_path), max_messages=3).batches == ["bus_job-00000001"]
+    assert len(engine.run_job(_job(tmp_path), max_messages=3).batches) == 1
     assert bus.queue == [_message(4, source="test"), _message(5, source="test")]
     plain = _job(tmp_path, steps=[{"name": "s", "sql": "SELECT 1 AS n"}],
                  outputs=[{"name": "o", "connection": "wh", "step": "s", "table": "t", "mode": "overwrite"}])

@@ -43,3 +43,5 @@ auth:
   refresh_token: "{{ secrets.refresh_token }}"
   login_customer_id: "{{ config.login_customer_id }}"
   api_version: v25
+
+macros: [macros.sql]                   # status_name(...) and from_micros(...), which the streams call

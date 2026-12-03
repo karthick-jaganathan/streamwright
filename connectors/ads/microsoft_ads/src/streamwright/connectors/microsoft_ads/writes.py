@@ -101,21 +101,31 @@ def _element(builder: client._Builder, item_type: str, plain: bool, row: Mapping
     return builder.item(item_type, row[columns[0]], path)
 
 
-def _describe(errors: Sequence[Mapping[str, Any]]) -> tuple[str | None, str]:
-    """(code, message) of an item's errors: the first ErrorCode (else Code), every message with its field."""
-    code, messages = None, []
+def _details(error: Mapping[str, Any]) -> dict[str, Any] | None:
+    """An error's fields beyond its code and message (spec error_fields): its numeric Code, FieldPath and Type."""
+    found = {"numeric_code": error.get("Code"), "field_path": error.get("FieldPath"), "type": error.get("Type")}
+    return {key: value for key, value in found.items() if value not in (None, "")} or None
+
+
+def _describe(errors: Sequence[Mapping[str, Any]]) -> tuple[str | None, str, dict[str, Any] | None]:
+    """
+    (code, message, details) of an item's errors: the first ErrorCode (else Code) and its details, every message with
+    its field.
+    """
+    code, details, messages = None, None, []
     for error in errors:
         if code is None and (error.get("ErrorCode") or error.get("Code") is not None):
             code = str(error.get("ErrorCode") or error.get("Code"))
+            details = _details(error)
         message = error.get("Message") or "; ".join(
             str(nested.get("Message")) for nested in _list_of(error.get("BatchErrors")) or ()
             if isinstance(nested, dict) and nested.get("Message")) or "rejected"
         messages.append("%s (field: %s)" % (message, error["FieldPath"]) if error.get("FieldPath") else message)
-    return code, "; ".join(messages)
+    return code, "; ".join(messages), details
 
 
-def _failures(response: Mapping[str, Any]) -> dict[int, tuple[str | None, str]]:
-    """{item index: (error code, message)} of the response's partial errors."""
+def _failures(response: Mapping[str, Any]) -> dict[int, tuple[str | None, str, dict[str, Any] | None]]:
+    """{item index: (error code, message, details)} of the response's partial errors."""
     found: dict[int, list[Mapping[str, Any]]] = {}
     for key in _ERRORS:
         for position, error in enumerate(_list_of(response.get(key)) or ()):

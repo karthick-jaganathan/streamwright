@@ -1,0 +1,60 @@
+# /*************************************************************************
+# * Copyright 2026 Karthick Jaganathan
+# *
+# * Licensed under the Apache License, Version 2.0 (the "License");
+# * you may not use this file except in compliance with the License.
+# * You may obtain a copy of the License at
+# *
+# * https://www.apache.org/licenses/LICENSE-2.0
+# *
+# * Unless required by applicable law or agreed to in writing, software
+# * distributed under the License is distributed on an "AS IS" BASIS,
+# * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# * See the License for the specific language governing permissions and
+# * limitations under the License.
+# **************************************************************************/
+
+# Puts the campaigns of three ad networks into one table with the business's own codes: the macros of
+# ../../macros/ad_codes.sql turn each network's status, channel type and bid strategy into ours (ENABLED, ACTIVE and
+# Active become live). Every job that lists the file uses the same codes; a status without a code fails the run, naming
+# it, so nothing is written with a wrong one.
+#
+#   streamwright duckdb run examples/files/jobs/campaigns/standardize.yaml    # writes /tmp/standard_campaigns
+kind: DuckDBJob
+version: 1
+name: files_campaigns_standardize
+description: The campaigns of three ad networks with the business's status, channel and bid strategy codes
+
+macros: [../../macros/ad_codes.sql]     # status_code(...), channel_code(...), bid_strategy_code(...)
+
+connections:
+  raw_data:
+    provider: files
+    roots: [../../data]                 # relative to this job's folder
+  standard:
+    provider: files
+    roots: [/tmp/standard_campaigns]
+
+steps:
+  - name: campaigns
+    description: The campaigns as each network's source exports them
+    connection: raw_data
+    read: json
+    path: campaigns.json
+
+  - name: standard_campaigns
+    sql: |
+      SELECT network, campaign_id, campaign_name,
+             status_code(network, status)                     AS status,
+             channel_code(network, channel_type)              AS channel,
+             bid_strategy_code(network, bidding_strategy)     AS bid_strategy
+      FROM campaigns
+      ORDER BY network, campaign_id
+
+outputs:
+  - name: standard_campaigns_file
+    connection: standard
+    step: standard_campaigns
+    mode: overwrite
+    path: campaigns.csv
+    format: csv

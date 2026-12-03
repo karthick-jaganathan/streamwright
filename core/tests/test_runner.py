@@ -553,24 +553,26 @@ def test_file_output_and_state(api, tmp_path):
     with open(str(out / files[0])) as stream:
         assert stream.read().splitlines() == ["id", "1", "2"]
     with open(str(out / "state.json")) as stream:
-        yesterday = datetime.date.today() - datetime.timedelta(days=1)
+        yesterday = datetime.datetime.now(datetime.UTC).date() - datetime.timedelta(days=1)
         assert json.load(stream) == {"bookmarks": {"items": {"{}": yesterday.isoformat()}}}
 
 
-def test_timezone_sets_the_run_date_and_windows(api, tmp_path):
+def test_the_sources_timezone_sets_the_run_date_and_windows(api, tmp_path):
     api.routes[("GET", "/items")] = lambda request: (200, {"data": [{"id": 1}]})
     source_path = tmp_path / "source.yaml"
     source_path.write_text(json.dumps(dict(make_source(api, incremental={"cursor_field": "id", "start": "today"},
                                                        request={"operation": {"path": "/items", "params": {
                                                            "since": "{{ window.start }}"}}}),
-                                           spec={"secrets": {"token": {"type": "string"}}})))
+                                           timezone="{{ config.timezone }}",
+                                           spec={"secrets": {"token": {"type": "string"}},
+                                                 "config": {"timezone": {"type": "string", "default": "UTC"}}})))
     secrets = tmp_path / "secrets.yaml"
     secrets.write_text("token: secret-token-1\n")
     os.chmod(str(secrets), 0o600)
 
     def bookmark(tz):
         out = tmp_path / ("out_" + tz.replace("/", "_"))
-        assert cli.main(["run", str(source_path), "--secrets", str(secrets), "--timezone", tz,
+        assert cli.main(["run", str(source_path), "--secrets", str(secrets), "--set", "timezone=%s" % tz,
                          "--output", "csv:%s" % out]) == 0
         with open(str(out / "state.json")) as stream:
             return json.load(stream)["bookmarks"]["items"]["{}"]
@@ -579,8 +581,10 @@ def test_timezone_sets_the_run_date_and_windows(api, tmp_path):
     for tz in ("Pacific/Kiritimati", "Pacific/Niue"):  # UTC+14 and UTC-11
         expected = (datetime.datetime.now(zoneinfo.ZoneInfo(tz)).date() - datetime.timedelta(days=1)).isoformat()
         assert bookmark(tz) == expected
-    # 25 hours apart, so their local dates are always different -- proving the flag takes effect
+    # 25 hours apart, so their local dates are always different -- proving the input takes effect
     assert bookmark("Pacific/Kiritimati") != bookmark("Pacific/Niue")
+    assert cli.main(["run", str(source_path), "--secrets", str(secrets), "--set", "timezone=Mars/Olympus",
+                     "--output", "csv:%s" % (tmp_path / "bad")]) == 2
 
 
 def test_cli_validate_takes_options_before_paths(tmp_path, capsys):
@@ -759,7 +763,7 @@ def test_file_name_templates_name_each_export_file(api, tmp_path, monkeypatch):
     assert cli.main(["run", str(path), "--set", "client=acme", "--output", "jsonl:%s" % out,
                      "--file-name", template]) == 0
     files = files_in(out)
-    today = datetime.date.today().isoformat()
+    today = datetime.datetime.now(datetime.UTC).date().isoformat()
     assert [re.sub(r"_\d{8}T\d{6}Z\.", "_TIMESTAMP.", name) for name in files] == [
         "acme/demo-doubled_%s_TIMESTAMP.jsonl" % today, "acme/demo-items_%s_TIMESTAMP.jsonl" % today]
     with open(str(out / files[0])) as stream:
@@ -779,7 +783,8 @@ def test_exports_name_their_files_in_the_yaml_and_file_name_replaces_them(api, t
     path = write_source(tmp_path, monkeypatch, source, config={"client": {"type": "string"}})
     out = tmp_path / "out"
     assert cli.main(["run", str(path), "--set", "client=acme", "--output", "csv:%s" % out]) == 0
-    assert files_in(out) == ["acme/doubled.csv", "items/%s.csv" % datetime.date.today().isoformat()]
+    today = datetime.datetime.now(datetime.UTC).date().isoformat()
+    assert files_in(out) == ["acme/doubled.csv", "items/%s.csv" % today]
     # the run's --file-name replaces both; another output ignores the YAML names
     assert cli.main(["run", str(path), "--set", "client=acme", "--output", "csv:%s" % (tmp_path / "cli"),
                      "--file-name", "{{ export }}.csv"]) == 0

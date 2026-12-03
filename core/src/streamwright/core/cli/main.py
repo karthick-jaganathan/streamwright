@@ -30,6 +30,7 @@ from streamwright.core.cli.jobs import JOB_OPTION
 from streamwright.core.cli.log_options import log_options, log_setup
 from streamwright.core.cli.parser import build_parser, build_plan_parser, build_validate_parser, command_parsers
 from streamwright.core.jobs.engine import engine_name
+from streamwright.core.service_configs import INSTALL_HINTS, service_kinds
 from streamwright.core.validation import engine
 from streamwright.core.validation.engine import NON_STRICT_CODES, check_components
 
@@ -159,6 +160,13 @@ def _job_kind(argv):
         return None
     paths = list(dict.fromkeys(_extract_all_paths(argv[1:], argv[0])))  # JOB and --job JOB may name the same
     kinds = {detect_kind(path) for path in paths} - {None, "source"}
+    # serve.yaml, console.yaml (also while its package is not installed): validate checks them, nothing runs them
+    services = kinds & {*service_kinds(), *INSTALL_HINTS}
+    if services and argv[0] != "validate":
+        service = services.pop()
+        raise ValueError("a `kind: %s` file is not run by `streamwright %s`: `streamwright %s FILE` starts it" % (
+            service, argv[0], service))
+    kinds -= services
     if len(kinds) > 1 or (kinds and len(paths) > 1):
         raise ValueError("a job command requires one manifest kind and path")
     return kinds.pop() if kinds else None

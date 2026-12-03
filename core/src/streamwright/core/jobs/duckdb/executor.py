@@ -22,7 +22,9 @@ The DuckDB executor: builds a job's steps in a Session and writes its outputs th
 Per batch: the batch's broker messages are the table `input` (a consume step shapes them), the steps are built, the
 write outputs run (each recorded with its receipt), then `_commits` (output, table_name, version, rows, batch_id) and
 `_file_errors` (step, path, reason) describe them, and the publish and apply outputs' rows become the batch's events,
-which the runner commits to the outbox with the batch and relays after the messages are acknowledged.
+which the runner commits to the outbox with the batch and relays after the messages are acknowledged. A write output
+whose `sql` reads an apply output's results (`delivered_outputs`, e.g. bookkeeping) is written after that relay
+(`write_delivered`), over every row of the batch; the apply output's columns are pinned for a batch that sent none.
 """
 
 import json
@@ -30,10 +32,12 @@ import logging
 
 from streamwright.core.jobs.apply.rules import DEFAULT_APPLY_ROWS
 from streamwright.core.jobs.duckdb.adapter import ReadContext, WriteContext
+from streamwright.core.jobs.duckdb.responses import delivered_tables, reads_results
 from streamwright.core.jobs.duckdb.steps import MESSAGES_TABLE, build_step, message_kind
 from streamwright.core.jobs.payload import declared_input, load_input
 from streamwright.core.jobs.policy import SKIPPED, ExecutionPolicy, classify_transient, guard
-from streamwright.core.jobs.refs import RefError, decode_value, encode_value
+from streamwright.core.jobs.refs import RefError, decode_value, encode_value, substitute
+from streamwright.core.jobs.state import StaleLeaseError
 from streamwright.core.jobs.step_log import StepLog, log_step_rows
 from streamwright.core.jobs.types import ExecutionResult, WriteReceipt, written_files
 from streamwright.core.jobs.write_rules import OutputSpec, check_output
@@ -75,12 +79,21 @@ class _BatchRun:
         self.declared_connections, self.config = executor.declared_connections, executor.config
         self.secrets, self.allowed_connectors, self.base_dir = (executor.secrets, executor.allowed_connectors,
                                                                 executor.base_dir)
-        self.limits, self.batch = executor.limits, context
+        self.limits, self.batch, self.state = executor.limits, context, executor.state
         self.pinned = manifest.setdefault("pinned", {})
         self.carry = manifest.setdefault("carry", {})
         self.previous_signatures = executor.previous_signatures
         self.file_errors, self.schema_reports, self.schema_signatures = [], [], []
         self.tolerated = []                          # (step or output name, "skip"|"warn") an on_error policy swallowed
+
+    @property
+    def constants(self):
+        """The batch's `{{ }}` constants."""
+        return {"batch.id": self.batch.batch_id, "batch.ts": self.batch.batch_ts}
+
+    def sql(self, text):
+        """SQL `text` with the batch's {{ batch.id }} and {{ batch.ts }} as quoted literals."""
+        return substitute(text, {}, self.constants, 0) if "{{" in text else text
 
     def values(self, step, column):
         """The distinct values of step.column, collected once per batch and pinned (runtime.limits.reference_values)."""
@@ -109,7 +122,7 @@ class _BatchRun:
 class DuckDBExecutor:
     def __init__(self, job, plan, session, adapters, *, secrets=None, allowed_connectors=None, base_dir=None,
                  previous_signatures=None, declared_connections=None, config=None, apply_outputs=(), payload=None,
-                 redact=None, log_row_values=True):
+                 redact=None, log_row_values=True, state=None):
         """
         `job`: resolved and checked; `adapters`: {provider: DuckDBAdapter} for its connections; `apply_outputs`: the
         names of its outputs that apply connector operations (their rows go to the outbox, like publish outputs);
@@ -128,6 +141,11 @@ class DuckDBExecutor:
         self.apply_outputs = frozenset(apply_outputs)
         self.payload = payload
         self.redact, self.log_row_values = redact, log_row_values
+        self.state = state                           # the job's state store (call steps' cache: {scope: store})
+        self.delivered_outputs = tuple(node.name for node in plan.outputs
+                                       if self._after(node) and not self._returns(node.item))
+        self._delivered_reads = frozenset(read for name in self.delivered_outputs
+                                          for read in reads_results(plan.by_name[name].item, self.apply_outputs))
 
     def execute(self, context, manifest, done, hooks):
         self.session.start_clock()            # runtime.timeout_seconds bounds each batch
@@ -135,6 +153,14 @@ class DuckDBExecutor:
             return self._execute(context, manifest, done, hooks)
         finally:
             self.session.stop_clock()
+
+    def _after(self, node):
+        """Whether an output runs after the batch's delivery: a response or a write over an apply output's results."""
+        return bool(reads_results(node.item, self.apply_outputs)) and not self._publishes(node.item)
+
+    def _returns(self, item):
+        """Whether an output's rows come back to the caller (a response output): it runs again on a resume."""
+        return self.adapters[self.connections[item["connection"]]["provider"]].returns_rows
 
     def _publishes(self, item):
         """Whether an output's rows go to the outbox (a publish or an apply output) instead of being written."""
@@ -167,14 +193,18 @@ class DuckDBExecutor:
         if run.file_errors:
             con.executemany("INSERT INTO _file_errors VALUES (?, ?, ?)", [tuple(e) for e in run.file_errors])
 
-    def _events(self, item):
-        """The rows of a publish or apply output (its `sql`, or its `step`), as JSON-ready events."""
+    def _events(self, run, item, manifest):
+        """The rows of a publish or apply output (its `sql`, or its `step`), as JSON-ready events; the columns of an
+        apply output a delivered output reads are pinned (`results_columns`)."""
         applies = item["name"] in self.apply_outputs
         limit = "apply_rows" if applies else "events"
         cap = int(self.limits.get(limit, DEFAULT_APPLY_ROWS if applies else 10000))
-        sql = item.get("sql") or "SELECT * FROM %s" % quote_ident(item["step"])
+        sql = run.sql(item.get("sql") or "SELECT * FROM %s" % quote_ident(item["step"]))
         cursor = self.session.con.execute("SELECT * FROM (%s) LIMIT %d" % (sql, cap + 1))
         names = [column[0] for column in cursor.description]
+        if item["name"].lower() in self._delivered_reads:
+            manifest.setdefault("results_columns", {})[item["name"]] = [
+                [column[0], str(column[1])] for column in cursor.description]
         rows = cursor.fetchall()
         if len(rows) > cap:
             raise ExecutionError("%s output %s has more than %d rows (runtime.limits.%s)" % (
@@ -193,33 +223,57 @@ class DuckDBExecutor:
         hooks.save_manifest(manifest)
         receipts = dict(done)
         publishes = [node for node in self.plan.outputs if self._publishes(node.item)]
-        for node in (node for node in self.plan.outputs if not self._publishes(node.item)):
-            with log_context(output=node.name):
-                if node.name in done:
-                    LOG.info("output %s already has a receipt for batch %s: skipped", node.name, context.batch_id)
-                    continue
-                self.session.check_clock()
-                receipt = self._write(run, node.item, hooks)
-                hooks.record_receipt(receipt, manifest)
-                receipts[node.name] = receipt.to_dict()
-                if receipt.already_committed:
-                    LOG.info("output %s: already committed in an earlier attempt", node.name)
-                else:
-                    LOG.info("output %s: %s rows to %s", node.name, receipt.rows, receipt.destination,
-                             extra=fields(event="output_end", export=node.name, records=receipt.rows))
-                    for path in written_files(receipt):
-                        LOG.info("output %s: wrote %s", node.name, path,
-                                 extra=fields(event="output_file", export=node.name, path=path))
+        for node in (node for node in self.plan.outputs if not self._publishes(node.item) and not self._after(node)):
+            receipts[node.name] = self._write_one(run, node, manifest, done, hooks)
         self._runtime_tables(run, receipts)
         events = {}
         for node in publishes:
             with log_context(output=node.name):
-                events[node.name] = rows = self._events(node.item)
+                events[node.name] = rows = self._events(run, node.item, manifest)
                 LOG.info("output %s: %d %s to the outbox", node.name, len(rows),
                          "operations" if node.name in self.apply_outputs else "events",
                          extra=fields(event="output_end", export=node.name, records=len(rows)))
         return ExecutionResult(events=events, schema_signatures=tuple(run.schema_signatures),
                                schema_reports=tuple(run.schema_reports))
+
+    def write_delivered(self, context, manifest, done, hooks, results):
+        """
+        Writes the `delivered_outputs` once the batch's rows were delivered (Runner), over `results` ({apply output:
+        [(payload, outcome)]}): every row of the batch, whichever run sent it.
+        """
+        run = _BatchRun(self, context, manifest)
+        reads = {name: rows for name, rows in results.items() if name.lower() in self._delivered_reads}
+        self.session.start_clock()
+        try:
+            with delivered_tables(self.session.con, reads, manifest.get("results_columns") or {}):
+                for name in self.delivered_outputs:
+                    try:
+                        self._write_one(run, self.plan.by_name[name], manifest, done, hooks)
+                    except StaleLeaseError:
+                        raise
+                    except Exception as exc:
+                        raise ExecutionError("output %s (written after the rows were sent): %s" % (name, exc)) from exc
+        finally:
+            self.session.stop_clock()
+
+    def _write_one(self, run, node, manifest, done, hooks):
+        """Writes an output unless it has a receipt (a response runs again) and records it; its receipt."""
+        with log_context(output=node.name):
+            if node.name in done and not self._returns(node.item):
+                LOG.info("output %s already has a receipt for batch %s: skipped", node.name, run.batch.batch_id)
+                return done[node.name]
+            self.session.check_clock()
+            receipt = self._write(run, node.item, hooks)
+            hooks.record_receipt(receipt, manifest)
+            if receipt.already_committed:
+                LOG.info("output %s: already committed in an earlier attempt", node.name)
+            else:
+                LOG.info("output %s: %s rows to %s", node.name, receipt.rows, receipt.destination,
+                         extra=fields(event="output_end", export=node.name, records=receipt.rows))
+                for path in written_files(receipt):
+                    LOG.info("output %s: wrote %s", node.name, path,
+                             extra=fields(event="output_file", export=node.name, path=path))
+            return receipt.to_dict()
 
     def _build(self, run, step):
         """Build one step under its execution policy (retry transient reads, on_error, timeout)."""
@@ -243,7 +297,7 @@ class DuckDBExecutor:
         log_step_rows(log, columns, lambda n: con.execute("SELECT * FROM %s LIMIT %d" % (relation, n)).fetchall(),
                       lambda: con.execute("SELECT count(*) FROM %s" % relation).fetchone()[0],
                       row_values=self.log_row_values, redact=self.redact,
-                      constants={"batch.id": run.batch.batch_id, "batch.ts": run.batch.batch_ts})
+                      constants=run.constants)
 
     def _write(self, run, item, hooks):
         spec = OutputSpec.from_mapping(item)
@@ -258,7 +312,7 @@ class DuckDBExecutor:
 
         def write():
             if spec.sql:
-                self.session.con.execute("CREATE OR REPLACE TEMP VIEW %s AS %s" % (source, spec.sql))
+                self.session.con.execute("CREATE OR REPLACE TEMP VIEW %s AS %s" % (source, run.sql(spec.sql)))
             hooks.fence()
             return adapter.write(WriteContext(self.session, spec.connection, connection, spec, source=source,
                                               batch=run.batch, values=run.values, limits=self.limits))

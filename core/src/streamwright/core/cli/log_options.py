@@ -17,15 +17,19 @@
 
 """
 The logging options of the commands (--log-level, --log, --log-format, --log-config, --log-max-chars)
-and the command's LogSetup made from them.
+and the command's LogSetup made from them; and the options of a run's own log file (--log-dir, --log-max-size,
+--log-retention) and the RunLogSettings made from them.
 """
 
 import argparse
+import os
 import sys
 
 import yaml
 
+from streamwright.core.config.inputs import InputError, parse_age, parse_size
 from streamwright.core.runtime import logs
+from streamwright.core.runtime.logs.run_file import LOG_DIR_ENV, MB, RunLogSettings
 
 
 def key_value(text):
@@ -84,6 +88,46 @@ def add_log_options(parser):
     parser.add_argument("--log-max-chars", type=_max_chars, default=logs.DEFAULT_MAX_CHARS, metavar="N",
                         help="cut log messages longer than N characters (bodies, SDK payloads), marking them "
                              "`... [truncated N chars]` (default %d; 0: never)" % logs.DEFAULT_MAX_CHARS)
+
+
+def _log_size(text):
+    try:
+        value = parse_size(text)
+    except InputError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if 0 < value < MB:
+        raise argparse.ArgumentTypeError("at least 1MB (0: no cap), got %r" % text)
+    return value
+
+
+def _log_age(text):
+    try:
+        return parse_age(text)
+    except InputError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def add_run_log_options(parser):
+    """The options of a run's own log file: the commands that run sources and jobs (run, duckdb run, spark run,
+    worker)."""
+    parser.add_argument("--log-dir", metavar="DIR",
+                        help="also write each run's log to a file of its own: DIR/YYYY/MM/DD/<job>.<run_id>.<time>.log "
+                             "(JSON lines; .log.gz once the run ends), and record where it is in the run's state "
+                             "database (runtime.state) for the console (default: $%s)" % LOG_DIR_ENV)
+    parser.add_argument("--log-max-size", type=_log_size, metavar="SIZE",
+                        help="the most a run's log file keeps (default 100MB; 0: no cap): past it, its first tenth and "
+                             "its last lines, with a line saying what was dropped between")
+    parser.add_argument("--log-retention", type=_log_age, metavar="AGE",
+                        help="when a run starts, delete the log directory's day folders older than this: days (30) or "
+                             "a duration (30d, 12h); 0 keeps them (default 30d)")
+
+
+def run_log_settings(options, environ=None):
+    """The RunLogSettings of a run command's options (--log-dir, else $STREAMWRIGHT_LOG_DIR); None without either."""
+    return RunLogSettings.from_environ(os.environ if environ is None else environ,
+                                       directory=getattr(options, "log_dir", None),
+                                       max_bytes=getattr(options, "log_max_size", None),
+                                       retention=getattr(options, "log_retention", None))
 
 
 def log_defaults():

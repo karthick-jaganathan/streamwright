@@ -17,9 +17,15 @@
 
 """Table sw_leases: Distributed fencing locks, resource slices, and worker heartbeats."""
 
-from sqlalchemy import BigInteger, Column, DateTime, PrimaryKeyConstraint, String, Table
+from sqlalchemy import BigInteger, Column, PrimaryKeyConstraint, String, Table
 
-from streamwright.core.jobs.state.tables.base import KEY_LEN, created_at_column, metadata, updated_at_column
+from streamwright.core.jobs.state.tables.base import (
+    KEY_LEN,
+    TIMESTAMP_TYPE,
+    created_at_column,
+    metadata,
+    updated_at_column,
+)
 
 __all__ = ["sw_leases"]
 
@@ -33,9 +39,9 @@ sw_leases = Table(
            comment="Identifier of the active worker instance holding the lease."),
     Column("epoch", BigInteger, nullable=False,
            comment="Monotonically increasing fencing token to prevent split-brain writes."),
-    Column("acquired_at", DateTime(timezone=True), nullable=False,
+    Column("acquired_at", TIMESTAMP_TYPE, nullable=False,
            comment="Timestamp when the lease was acquired or last renewed."),
-    Column("expires_at", DateTime(timezone=True), nullable=True,
+    Column("expires_at", TIMESTAMP_TYPE, nullable=True,
            comment="Expiration timestamp after which the lease may be acquired by another worker."),
     created_at_column(),
     updated_at_column(),

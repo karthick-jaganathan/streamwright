@@ -41,10 +41,9 @@ transform:
                record->>'$.campaign.id'   AS campaign_id,
                record->>'$.ad_group.id'   AS ad_group_id,
                record->>'$.ad_group.name' AS ad_group_name,
-               CASE record->>'$.ad_group.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS status,
+               status_name(record->>'$.ad_group.status') AS status,
                record->>'$.ad_group.type' AS ad_group_type,                     -- SEARCH_STANDARD, DISPLAY_STANDARD, ...
-               round((record->>'$.ad_group.cpc_bid_micros')::BIGINT * 0.000001, 2) AS cpc_bid
+               from_micros(record->>'$.ad_group.cpc_bid_micros') AS cpc_bid
         FROM raw_ad_groups
 export:
   ad_groups:

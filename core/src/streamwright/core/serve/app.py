@@ -22,36 +22,45 @@ The HTTP API of `streamwright serve` (plan §5.10): the job CLI's commands as en
     POST /v1/jobs/{job}/validate           duckdb validate --set ...
     GET  /v1/jobs/{job}/plan               duckdb plan
     GET  /v1/jobs/{job}/status             the caller's latest runs of the job
-    GET  /v1/runs/{run_id}                 a run: queued, running, succeeded or failed, with its summary
+    GET  /v1/runs/{run_id}                 a run: queued, running, succeeded or failed, with its summary (and its
+                                           response rows and downloads)
+    GET  /v1/runs/{run_id}/downloads/{output}/{part}
+                                           one file of a run's download output, streamed (downloads.via: stream)
     GET  /healthz, /readyz, /openapi.json  liveness, readiness (the state store answers), the caller's API
     GET  /docs                             Swagger UI over the caller's API, with `docs: {enabled: true}` (a page
                                            without data; otherwise 404 like any unknown path)
     GET  /metrics                          Prometheus metrics of the caller's jobs, with `metrics: {enabled: true}`
 
+With `cors: {origins: [...]}`, browser pages of those origins may call the API (preflight answered; bearer tokens,
+no cookies).
+
 A run is queued, then the request waits up to limits.wait_seconds for it (200 with the run when it ends, else 202
-with its Location); `options.async` answers 202 at once. Every response carries X-Request-ID (the caller's when it
-is 1-128 of A-Z a-z 0-9 . _ -, else a new one). Bodies are JSON, read up to the job's limit (413 beyond); query
-strings are refused (400). Errors are {"status": "error", "code", "message", "request_id"}: nothing internal.
+with its Location and Retry-After); `options.async` answers 202 at once. Every response carries X-Request-ID (the
+caller's when it is 1-128 of A-Z a-z 0-9 . _ -, else a new one). Bodies are JSON, read up to the job's limit (413
+beyond); query strings are refused (400). Errors are {"status": "error", "code", "message", "request_id"}: nothing
+internal.
 """
 
 import logging
 import re
 import time
+import urllib.parse
 from types import MappingProxyType
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import JSONResponse, Response
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from streamwright.core.http_service.auth import Authenticator
+from streamwright.core.http_service.errors import RequestError
 from streamwright.core.runtime.logs import log_context
 from streamwright.core.runtime.logs.context import new_request_id
-from streamwright.core.serve.auth import Authenticator
 from streamwright.core.serve.docs import docs_page
-from streamwright.core.serve.envelope import RequestError
 from streamwright.core.serve.metrics import CONTENT_TYPE, HttpMetrics, render
 from streamwright.core.serve.openapi import openapi
-from streamwright.core.serve.service import view
 
 __all__ = ["REQUEST_ID", "create_app"]
 
@@ -59,6 +68,9 @@ LOG = logging.getLogger("streamwright.serve")
 ACCESS = logging.getLogger("streamwright.serve.access")
 REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _HEADERS = MappingProxyType({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+_RETRY_AFTER = "2"                                # a 202's hint: poll the run again after this many seconds
+_CORS_HEADERS = ("Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID")
+_CORS_EXPOSED = ("Location", "Retry-After", "X-Request-ID", "Content-Disposition")
 
 
 def _json(status, body, request_id, headers=None):
@@ -138,7 +150,9 @@ class _Api:
         if not envelope.run_async and served.entry.wait_seconds:
             run = await self.service.wait(run, served.entry.wait_seconds)
         ended = run["status"] in ("succeeded", "failed")
-        return (200 if ended else 202), view(run), None if ended else {"Location": "/v1/runs/%s" % run["run_id"]}
+        shown = await run_in_threadpool(self.service.show, run)
+        return (200 if ended else 202), shown, None if ended else {"Location": "/v1/runs/%s" % run["run_id"],
+                                                                   "Retry-After": _RETRY_AFTER}
 
     async def validate(self, request, principal, request_id):
         name = request.path_params["job"]
@@ -154,7 +168,16 @@ class _Api:
 
     async def run(self, request, principal, request_id):
         run = await run_in_threadpool(self.service.run_state, request.path_params["run_id"], principal)
-        return 200, view(run), None
+        return 200, await run_in_threadpool(self.service.show, run), None
+
+    async def download(self, request, principal, request_id):
+        params = request.path_params
+        chunks, size, media, name = await run_in_threadpool(self.service.download, params["run_id"],
+                                                            params["output"], params["part"], principal)
+        headers = {**_HEADERS, "Content-Disposition": _attachment(name)}
+        if size is not None:
+            headers["Content-Length"] = str(size)
+        return StreamingResponse(chunks, media_type=media, headers=headers)
 
     async def openapi(self, request, principal, request_id):
         granted = [self.service.jobs[name] for name in self.service.granted(principal)]
@@ -199,7 +222,10 @@ def create_app(service, authenticator=None):
                               "message": "no such endpoint" if status == 404 else "method not allowed",
                               "request_id": request_id}, request_id)
 
-    return Starlette(exception_handlers={404: not_found, 405: not_found}, routes=[
+    cors = [Middleware(CORSMiddleware, allow_origins=list(service.config.cors_origins), allow_methods=["GET", "POST"],
+                       allow_headers=list(_CORS_HEADERS), expose_headers=list(_CORS_EXPOSED), allow_credentials=False,
+                       max_age=600)] if service.config.cors_origins else []
+    return Starlette(exception_handlers={404: not_found, 405: not_found}, middleware=cors, routes=[
         route("/healthz", api.healthz, "GET", authenticate=False),
         route("/readyz", api.readyz, "GET", authenticate=False),
         route("/openapi.json", api.openapi, "GET"),
@@ -211,4 +237,11 @@ def create_app(service, authenticator=None):
         route("/v1/jobs/{job}/plan", api.plan, "GET"),
         route("/v1/jobs/{job}/status", api.status, "GET"),
         route("/v1/runs/{run_id}", api.run, "GET"),
+        route("/v1/runs/{run_id}/downloads/{output}/{part}", api.download, "GET"),
     ])
+
+
+def _attachment(name):
+    """The Content-Disposition of a download (RFC 6266): its name in ASCII without quotes or controls, and as it is."""
+    plain = "".join(c if " " <= c <= "~" and c not in '"\\' else "_" for c in name)
+    return "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (plain, urllib.parse.quote(name, safe=""))

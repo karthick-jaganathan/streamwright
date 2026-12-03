@@ -27,3 +27,14 @@ The warehouse (`/tmp/orders_analytics.duckdb`) and the export folder (`/tmp/orde
 change them with an overlay. Without `runtime.state` a run keeps no bookkeeping between runs; add
 `runtime: {state: {connection: analytics_warehouse}}` to keep batches, receipts and leases in the warehouse's
 `streamwright` schema.
+
+## Your own codes with macros
+
+`jobs/campaigns/standardize.yaml` reads `data/campaigns.json`, campaigns of three ad networks, and writes them to
+`/tmp/standard_campaigns/campaigns.csv` with the business's own status, channel and bid strategy codes. The codes are
+macros in `macros/ad_codes.sql`, which the job lists under `macros:`; any other job can list the same file. A status
+without a code fails the run, naming it.
+
+```bash
+streamwright run examples/files/jobs/campaigns/standardize.yaml
+```

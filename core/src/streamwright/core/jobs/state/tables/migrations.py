@@ -15,25 +15,39 @@
 # * limitations under the License.
 # **************************************************************************/
 
-"""Table sw_migrations: Migration version history registry and persistent instance identity store."""
+"""Table sw_migrations: Migration version history registry and persistent instance identity store; ledger_table
+makes the same table for another family of tables (a plug-in's own)."""
 
-from sqlalchemy import BigInteger, Column, DateTime, PrimaryKeyConstraint, String, Table
+from sqlalchemy import BigInteger, Column, PrimaryKeyConstraint, String, Table
 
-from streamwright.core.jobs.state.tables.base import KEY_LEN, created_at_column, metadata, updated_at_column
-
-__all__ = ["sw_migrations"]
-
-sw_migrations = Table(
-    "sw_migrations",
+from streamwright.core.jobs.state.tables.base import (
+    KEY_LEN,
+    TIMESTAMP_TYPE,
+    created_at_column,
     metadata,
-    Column("version", BigInteger, autoincrement=False, nullable=False,
-           comment="Sequential integer migration version number."),
-    Column("name", String(KEY_LEN), nullable=False, comment="Descriptive migration identifier name."),
-    Column("applied_at", DateTime(timezone=True), nullable=False, comment="Timestamp when the migration was applied."),
-    Column("store_id", String(KEY_LEN), nullable=False,
-           comment="Persistent unique store identifier UUID for cross-environment coordination."),
-    created_at_column(),
-    updated_at_column(),
-    PrimaryKeyConstraint("version", name="pk_sw_migrations"),
-    comment="State database schema migration history and persistent store instance identity.",
+    updated_at_column,
 )
+
+__all__ = ["ledger_table", "sw_migrations"]
+
+
+def ledger_table(name, meta, comment):
+    """A table recording a family's applied migrations and its store's identity, named `name`, in MetaData `meta`."""
+    return Table(
+        name,
+        meta,
+        Column("version", BigInteger, autoincrement=False, nullable=False,
+               comment="Sequential integer migration version number."),
+        Column("name", String(KEY_LEN), nullable=False, comment="Descriptive migration identifier name."),
+        Column("applied_at", TIMESTAMP_TYPE, nullable=False, comment="Timestamp when the migration was applied."),
+        Column("store_id", String(KEY_LEN), nullable=False,
+               comment="Persistent unique store identifier UUID for cross-environment coordination."),
+        created_at_column(),
+        updated_at_column(),
+        PrimaryKeyConstraint("version", name="pk_%s" % name),
+        comment=comment,
+    )
+
+
+sw_migrations = ledger_table("sw_migrations", metadata,
+                             "State database schema migration history and persistent store instance identity.")

@@ -54,8 +54,7 @@ transform:
                record->>'$.ad_group_criterion.audience.audience'                    AS audience,
                coalesce((record->>'$.ad_group_criterion.negative')::BOOLEAN, false) AS negative,
                (record->>'$.ad_group_criterion.bid_modifier')::DOUBLE               AS bid_modifier,
-               CASE record->>'$.ad_group_criterion.status' WHEN 'ENABLED' THEN 'active' WHEN 'PAUSED' THEN 'paused'
-                    WHEN 'REMOVED' THEN 'removed' END AS status
+               status_name(record->>'$.ad_group_criterion.status')                  AS status
         FROM raw_audience_targets
 export:
   audience_targets:

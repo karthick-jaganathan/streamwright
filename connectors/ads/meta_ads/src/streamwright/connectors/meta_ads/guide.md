@@ -214,6 +214,10 @@ outputs:
       on_row_error: continue
 ```
 
+A rejected row keeps the Graph API error code (`100`) and, for `apply.error_rules`, its `subcode`, `type`, `title`,
+`http_status` and `fbtrace_id`. The connector's own rule fails the batch at once on codes 10, 190 and 200 (permissions,
+an invalid token); a job's rules come first.
+
 ## Engines
 
 ### Execution & Behavior

@@ -35,7 +35,7 @@ import os
 import yaml
 
 from streamwright.core.config import grammar
-from streamwright.core.config.reader import load_yaml
+from streamwright.core.config.reader import invalid_yaml, load_yaml, load_yaml_text
 
 __all__ = [
     "SOURCE_FILES",
@@ -47,6 +47,7 @@ __all__ = [
     "load_source",
     "missing_path_message",
     "read_source",
+    "read_source_text",
     "source_folder",
 ]
 
@@ -217,8 +218,35 @@ def load_source(path):
     return grammar.to_internal(read_source(path))
 
 
+def _anchor_macros(source, folder):
+    """The `macros:` files of a source read from `folder`, relative paths made absolute (others are left as given)."""
+    macros = source.get("macros") if isinstance(source, dict) else None
+    if isinstance(macros, list):
+        source["macros"] = [os.path.normpath(os.path.join(folder, item))
+                            if isinstance(item, str) and item.strip() and not os.path.isabs(item) else item
+                            for item in macros]
+
+
+def read_source_text(text):
+    """
+    A single-file source given as YAML text (its streams inline under `streams:`), as it is written; raises
+    SourceFilesError. A stream file's text is not a source: its source folder is.
+    """
+    try:
+        source = load_yaml_text(text)
+    except yaml.YAMLError as exc:
+        raise SourceFilesError(invalid_yaml("the source text", exc)) from None
+    if isinstance(source, dict) and source.get("kind") == "stream":
+        raise SourceFilesError("the text is a stream file (kind: stream): a stream is read with its source, from "
+                               "the source folder")
+    return source
+
+
 def read_source(path):
-    """Reads the source at `path` (a path, see find_source, or a SourceLayout) as one document, as it is written."""
+    """
+    Reads the source at `path` (a path, see find_source, or a SourceLayout) as one document, as it is written, but
+    for its `macros:` files: relative to the source's folder, they are made absolute (the runtime reads them).
+    """
     layout = path if isinstance(path, SourceLayout) else find_source(path)
     def read_yaml(filename):
         try:
@@ -229,6 +257,7 @@ def read_source(path):
             raise SourceFilesError("%s%s: invalid YAML" % (filename, location)) from None
 
     source = read_yaml(layout.source_file)
+    _anchor_macros(source, os.path.dirname(os.path.abspath(layout.source_file)))
     if layout.folder is None:
         return source
     problems = list(layout.problems)

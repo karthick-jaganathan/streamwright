@@ -25,8 +25,8 @@ from types import MappingProxyType
 import pytest
 import yaml
 
+from streamwright.core.http_service.state_store import open_state
 from streamwright.core.serve.config import load_service
-from streamwright.core.serve.queue_store import open_queue
 from streamwright.core.serve.service import Service
 from streamwright.core.serve.worker import Worker, execute_run
 
@@ -89,7 +89,7 @@ class Feed:
         return (self.folder / "out" / tenant / client).read_text().splitlines()
 
     def serve_yaml(self, jobs=None, **top):
-        data = {"bind": "127.0.0.1:8080", "state": {"url": "sqlite:///queue.db"},
+        data = {"kind": "serve", "bind": "127.0.0.1:8080", "state": {"url": "sqlite:///queue.db"},
                 "auth": {"api_keys": [{"id": "crm", "sha256_env": "SW_KEY_CRM", "claims": {"tenant": "t1"}},
                                       {"id": "ops", "sha256_env": "SW_KEY_OPS", "claims": {"tenant": "t2"}}]},
                 "jobs": jobs or {"client_feed": copy.deepcopy(dict(DEFAULT_ENTRY))}}
@@ -107,7 +107,7 @@ class Feed:
 
     def service(self, jobs=None, **top):
         config = self.config(jobs, **top)
-        store = open_queue(config.state)
+        store = open_state(config.state)
         store.initialize()
         return Service(config, store)
 

@@ -67,7 +67,7 @@ def prepare_run(runner, selected):
         raise SourceError("unknown stream(s): %s (streams/exports: %s)" % (
             ", ".join(unknown), ", ".join(sorted(set(runner.streams) | set(runner.export_owner)))))
     if runner.plan is None:
-        planner = sql.Sandbox()
+        planner = sql.Sandbox(macros=runner.macros)
         try:
             runner.plan = sql.SourcePlan(planner, runner.source)
         finally:

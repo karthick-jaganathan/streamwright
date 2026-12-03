@@ -114,5 +114,7 @@ CONNECTOR = ConnectorDefinition(
     # the transient statuses Google's guide says to retry (a daily quota is DAILY_QUOTA_EXHAUSTED, not retried); a
     # stream's `retry.codes` replace them
     retry_codes=("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "UNKNOWN", "ABORTED"),
+    # a rejected record's error beyond its code (the reason) and message (ingestion._rejection): what rules may match
+    error_fields=("field",),
     loggers=("google.ads.datamanager_v1", "google.auth"),
 )

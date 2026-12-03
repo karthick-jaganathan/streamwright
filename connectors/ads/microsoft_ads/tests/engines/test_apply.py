@@ -159,7 +159,9 @@ def test_created_rows_get_their_ids_and_a_rejected_row_fails_alone(tmp_path, soa
     assert 'type="ManualCpcBiddingScheme"' in xml
     assert _outbox(tmp_path) == [
         ("applied", {"Id": 901}, None, None), ("applied", {"Id": 902}, None, None),
-        ("failed", None, "CampaignServiceInvalidCampaignName", "The name is not valid. (field: MicrosoftClickId)")]
+        ("failed", {"tag": "unclassified", "then": "continue",                 # the error's fields, for rules
+                    "error": {"numeric_code": 1102, "field_path": "MicrosoftClickId", "type": "BatchError"}},
+         "CampaignServiceInvalidCampaignName", "The name is not valid. (field: MicrosoftClickId)")]
 
 
 def test_a_row_that_does_not_fit_the_item_fails_without_a_call(tmp_path, soap):
@@ -225,7 +227,7 @@ def test_nested_partial_errors_and_identities_map_to_their_rows():
                 "NestedPartialErrors": {"BatchErrorCollection": [
                     {"Index": 1, "Code": 1, "ErrorCode": None, "Message": None, "FieldPath": None,
                      "BatchErrors": {"BatchError": [{"Index": 0, "Message": "The URL is not valid."}]}}]}}
-    assert writes._failures(response) == {1: ("1", "The URL is not valid.")}
+    assert writes._failures(response) == {1: ("1", "The URL is not valid.", {"numeric_code": 1})}
     assert writes._ids(response) == [{"Id": 7, "Version": 1}, None]
 
 

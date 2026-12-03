@@ -20,11 +20,14 @@ __all__ = ["ApplyError", "RowsRejectedError"]
 
 
 class ApplyError(Exception):
-    """Rows could not all be applied: rejected rows under on_row_error: fail, an unknown outcome held, a bad call."""
+    """Rows could not all be applied: rows rejected so their batch fails, an unknown outcome held, a bad call."""
 
 
 class RowsRejectedError(ApplyError):
-    """Rows of batch `batch_id` were rejected under on_row_error: fail, so the batch fails (a retry resends them)."""
+    """
+    Rows of batch `batch_id` were rejected under on_row_error: fail, above error_threshold, or by an error rule's then:
+    fail, so the batch fails (a retry resends them, the ignored ones excepted).
+    """
 
     def __init__(self, message, batch_id):
         super().__init__(message)

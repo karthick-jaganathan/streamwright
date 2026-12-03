@@ -37,9 +37,10 @@ comparisons that take a list as one value (`x IN ($ids)`, `x = $ids`) are report
 
 DuckDB runs embedded and locked down: each step is one SELECT statement that reads only its stream's tables (and its
 own CTEs) and the table functions range, generate_series, unnest, json_each and json_tree; no files, network,
-extensions, settings or logs; one thread and 1GB of memory, spilling to a private temporary folder that is removed
-after the run. In `page` mode the steps of one page get 60 seconds, and each step at most 1,000,000 rows; in `run`
-mode each step gets 10 minutes.
+extensions, settings or logs; one thread and 1GB of memory by default (LIMITS; the source's or stream's `runtime`
+sets `threads` and `memory_limit`), spilling to a private temporary folder that is removed after the run. In `page`
+mode the steps of one page get 60 seconds, and each step at most 1,000,000 rows; in `run` mode each step gets 10
+minutes. The source's `macros:` (core.sql.macros) are made in it first, so steps call them.
 
 These limits are best effort inside the process: DuckDB checks the time between batches of rows (one slow function
 call runs to its end), and memory outside its buffer manager is not counted. When the queries are not trusted (a
@@ -59,6 +60,7 @@ from streamwright.core.engine.sql.plans import (
 from streamwright.core.engine.sql.sandbox import Sandbox
 from streamwright.core.engine.sql.tables import (
                                                  COLUMNS,
+                                                 LIMITS,
                                                  MODES,
                                                  PARAMETER_TYPES,
                                                  SqlError,
@@ -69,6 +71,7 @@ from streamwright.core.engine.sql.tables import (
 
 __all__ = [
                                                  "COLUMNS",
+                                                 "LIMITS",
                                                  "MODES",
                                                  "PARAMETER_TYPES",
                                                  "Sandbox",

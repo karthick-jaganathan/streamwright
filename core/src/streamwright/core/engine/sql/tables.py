@@ -32,12 +32,9 @@ TIMEOUT = 60.0             # seconds for the steps of one page (page mode), and 
 TRANSFORM_TIMEOUT = 600.0  # seconds for one step of a run-mode stream
 MAX_ROWS = 1000000         # rows a page-mode step can make from one page
 MODES = ("page", "run")
-# table functions a query can use (no others: they read settings, files or change the connection)
+# table functions a query can use (no others: they read settings, files or change the connection); the functions it
+# may not call are core.sql.analysis.DENIED_FUNCTIONS
 TABLE_FUNCTIONS = ("range", "generate_series", "unnest", "json_each", "json_tree")
-# functions that read or change the connection's settings or logs (built-in macros that run a subquery, which could
-# read other table functions, are denied too: Sandbox.denied)
-DENIED_FUNCTIONS = ("current_setting", "getvariable", "getenv", "enable_logging", "disable_logging",
-                    "truncate_duckdb_logs", "write_log", "query", "query_table")
 # the DuckDB type of a config input (by its spec.config type) as a `$name` parameter; a list is a LIST of its items'
 PARAMETER_TYPES = MappingProxyType({"string": "VARCHAR", "integer": "BIGINT", "number": "DOUBLE", "boolean": "BOOLEAN",
                                     "date": "DATE"})

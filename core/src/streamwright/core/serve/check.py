@@ -20,23 +20,19 @@ job entry (name, bindings, limits, principals) and each manifest it lists, throu
 may set, the SQL and path rules). The environment's values (API key digests, secrets) are the start's to check.
 """
 
+import yaml
+
+from streamwright.core.http_service.config_files import NOT_READ, unread_includes
 from streamwright.core.serve.config import ServiceError, load_service
 from streamwright.core.serve.rules import served_job
 
-__all__ = ["is_serve_config", "validate_service"]
+__all__ = ["validate_service", "validate_service_text"]
 
 
-def is_serve_config(data):
-    """Whether a YAML document is a serve.yaml: no `kind`, and `jobs` maps names to entries with a `manifest`."""
-    jobs = data.get("jobs") if isinstance(data, dict) and "kind" not in data else None
-    return isinstance(jobs, dict) and bool(jobs) and all(isinstance(entry, dict) and "manifest" in entry
-                                                         for entry in jobs.values())
-
-
-def validate_service(path):
-    """The problems and warnings of serve.yaml at `path`: ([message], [message])."""
+def validate_service(path, text=None):
+    """The problems and warnings of serve.yaml at `path` (`text`: its content, when read): ([message], [message])."""
     try:
-        service = load_service(path, environ={}, static=True)
+        service = load_service(path, environ={}, static=True, text=text)
     except ServiceError as exc:
         return list(exc.problems), []
     problems, warnings = [], []
@@ -45,3 +41,18 @@ def validate_service(path):
         problems.extend(found)
         warnings.extend(cautions)
     return problems, warnings
+
+
+def validate_service_text(text):
+    """
+    The problems of serve.yaml's `text`, and what it names but no text can read (it has no folder: the files it
+    includes, its jobs' manifests, whose checks are the file's): ([message], [message]).
+    """
+    try:
+        service = load_service(None, environ={}, static=True, text=text)
+    except ServiceError as exc:
+        return list(exc.problems), []
+    unread = unread_includes(yaml.safe_load(text))
+    if service.jobs:
+        unread.append("jobs: the manifests of %s: %s" % (", ".join(service.jobs), NOT_READ))
+    return [], unread

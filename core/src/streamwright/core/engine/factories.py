@@ -18,7 +18,8 @@
 """Authentication and HTTP client construction for source runs."""
 
 from streamwright.core.config.inputs import parse_duration
-from streamwright.core.net.http import Authenticator, HttpClient, RateLimiter
+from streamwright.core.net.http import Authenticator, HttpClient
+from streamwright.core.net.policies import rate_limiter
 from streamwright.core.runtime import components
 from streamwright.core.runtime.components import ComponentLoadError
 from streamwright.core.runtime.source_connectors import select_transport
@@ -63,18 +64,17 @@ class AuthFactory:
 
 
 class ClientFactory:
-    def __init__(self, context, session, authenticator, http):
+    def __init__(self, context, session, authenticator, http, owner=None):
+        """`owner`: the connector, whose rate limits with the same `shared_by` share one limiter in a run."""
         self.context = context
         self.session = session
         self.authenticator = authenticator
         self.http = http
+        self.owner = owner
         self.shared_limiter = self.limiter(http.get("rate_limit"))
 
     def limiter(self, limit):
-        if not limit:
-            return None
-        return RateLimiter(limit["requests"], parse_duration(limit["per"]).total_seconds(),
-                           self.context.clock, self.context.sleep)
+        return rate_limiter(limit, self.owner, self.context.clock, self.context.sleep)
 
     def stream_limiter(self, stream):
         return self.limiter(stream["rate_limit"]) if stream.get("rate_limit") else self.shared_limiter

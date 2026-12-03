@@ -17,7 +17,7 @@
 
 import yaml
 
-__all__ = ["load_yaml"]
+__all__ = ["cannot_read", "invalid_yaml", "load_yaml", "load_yaml_text"]
 
 
 class _ConfigLoader(yaml.SafeLoader):
@@ -32,3 +32,20 @@ def load_yaml(path):
     with open(path, encoding="utf-8") as stream:
         return yaml.load(stream, Loader=_ConfigLoader)
 
+
+def load_yaml_text(text):
+    """load_yaml for YAML text. Raises yaml.YAMLError."""
+    return yaml.load(text, Loader=_ConfigLoader)
+
+
+def cannot_read(path, exc):
+    """The message of a file that cannot be read (an OSError, or text that is not UTF-8)."""
+    return "cannot read %r: %s" % (path, getattr(exc, "strerror", None) or str(exc) or type(exc).__name__)
+
+
+def invalid_yaml(where, exc):
+    """The message of text that is not YAML: `where` is not valid YAML at line L, column C: problem."""
+    mark = getattr(exc, "problem_mark", None)
+    position = " at line %d, column %d" % (mark.line + 1, mark.column + 1) if mark is not None else ""
+    problem = getattr(exc, "problem", None)
+    return "%s is not valid YAML%s%s" % (where, position, ": %s" % problem if problem else "")

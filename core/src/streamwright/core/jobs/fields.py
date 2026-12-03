@@ -40,19 +40,22 @@ class Field:
       fields       {key: Field} of a mapping with known keys (unknown keys are errors unless open)
       values       Field of every value of a mapping keyed by names (connections, spec.config)
       items        Field of every list item
+      discriminator  the key that says what the mapping is: missing or outside its enum, the other keys are not
+                   reported (that error explains them)
       variants     {discriminator value: {key: Field}}: extra keys allowed when `discriminator` has that value
       default      the value used when the key is absent: the JSON schema's `default` annotation (not checked)
+      hints        {unknown key of a mapping, or text outside `enum`: text}: what to write instead, added to its error
     """
 
     def __init__(self, kind=None, *, required=False, enum=None, pattern=None, minimum=None, maximum=None,
                  min_items=None, fields=None, values=None, items=None, open=False, description="", discriminator=None,
-                 variants=None, default=None):
+                 variants=None, default=None, hints=None):
         self.kind = kind if kind is None or isinstance(kind, tuple) else (kind,)
         self.required, self.enum, self.pattern, self.minimum, self.min_items = (
             required, enum, pattern, minimum, min_items)
         self.fields, self.values, self.items, self.open = fields, values, items, open
         self.description, self.discriminator, self.variants = description, discriminator, variants or {}
-        self.default, self.maximum = default, maximum
+        self.default, self.maximum, self.hints = default, maximum, hints or {}
 
 
 def path_text(path):
@@ -73,7 +76,9 @@ def check_field(value, field, path=()):
         return [("bad-type", path, "expected %s" % " or ".join(_TYPE_NAMES[k] for k in field.kind))]
     found = []
     if field.enum is not None and value not in field.enum:
-        found.append(("bad-value", path, "%r is not one of %s" % (value, ", ".join(map(str, field.enum)))))
+        hint = field.hints.get(value) if isinstance(value, str) else None
+        found.append(("bad-value", path, "%r is not one of %s%s" % (value, ", ".join(map(str, field.enum)),
+                                                                    "; %s" % hint if hint else "")))
     if field.pattern is not None and isinstance(value, str) and not re.match(field.pattern, value):
         found.append(("bad-value", path, "%r does not match %s" % (value, field.pattern)))
     if field.minimum is not None and isinstance(value, (int, float)) and value < field.minimum:
@@ -103,19 +108,28 @@ def _known_fields(value, field):
     return dict(field.fields or {}, **(_variant(value, field) or {}))
 
 
+def _refused_variant(value, field):
+    """Whether the discriminator is missing or outside its enum: that error explains the other keys (not reported)."""
+    rule = (field.fields or {}).get(field.discriminator) if field.discriminator is not None else None
+    return rule is not None and rule.enum is not None and value.get(field.discriminator) not in rule.enum
+
+
 def _check_mapping(value, field, path):
     found = []
     if field.fields is not None:
         known = _known_fields(value, field)
         for key, rule in known.items():
             if rule.required and key not in value:
-                found.append(("missing-key", (*path, key), "`%s` is required" % key))
+                only = " (`%s: %s`)" % (key, rule.enum[0]) if rule.enum is not None and len(rule.enum) == 1 else ""
+                found.append(("missing-key", (*path, key), "`%s` is required%s" % (key, only)))
+        refused = _refused_variant(value, field)
         for key, item in value.items():
             if key in known:
                 found.extend(check_field(item, known[key], (*path, key)))
-            elif not field.open or _variant(value, field) is not None:
-                found.append(("unknown-key", (*path, key), "unknown key %r (keys: %s)" % (
-                    key, ", ".join(sorted(known)))))
+            elif not refused and (not field.open or _variant(value, field) is not None):
+                hint = field.hints.get(key)
+                found.append(("unknown-key", (*path, key), "unknown key %r (keys: %s)%s" % (
+                    key, ", ".join(sorted(known)), "; %s" % hint if hint else "")))
     if field.values is not None:
         for key, item in value.items():
             found.extend(check_field(item, field.values, (*path, key)))

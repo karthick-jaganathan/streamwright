@@ -27,6 +27,7 @@ from typing import Any, Final
 
 from streamwright.core.io.file_formats import option_problems, regex_problem
 from streamwright.core.jobs import naming
+from streamwright.core.jobs.path_windows import WINDOW_ARGUMENTS, window_problems
 from streamwright.core.runtime.contract import EngineCapabilities, OperationKind
 
 __all__ = ["DUCKDB_WRITE_MODES", "FILE_DUCKDB_CAPABILITIES", "FILE_ENGINE_CAPABILITIES", "FILE_SOURCE_CAPABILITIES",
@@ -42,7 +43,8 @@ INGEST_ARGUMENTS: Final = ("schema_mode", "columns", "column_groups", "vocabular
 def check_read(arguments: Mapping[str, Any]) -> list[str]:
     """
     The `options` are the format's reader options (the vocabulary of `file_formats.OPTIONS`); `recursive` goes with
-    `match`; `match` is a literal regex; a list of paths names at least one.
+    `match`; `match` is a literal regex; a list of paths names at least one; date placeholders go with their window
+    (path_windows).
     """
     problems = option_problems(arguments.get("format") or "auto", arguments.get("options"))
     if arguments.get("path") in ([], ()):
@@ -55,6 +57,7 @@ def check_read(arguments: Mapping[str, Any]) -> list[str]:
         problems.append("`recursive` goes with `match` (the folder to look in is `path`)")
     if arguments.get("vocabulary") is not None and arguments.get("columns") is None:
         problems.append("`vocabulary` only applies together with `columns`")
+    problems.extend(window_problems(arguments))
     return problems
 
 
@@ -82,7 +85,7 @@ FILE_SOURCE_CAPABILITIES: Final = EngineCapabilities(
     engine="source",
     operation_kinds=frozenset({OperationKind.READ}),
     arguments=MappingProxyType({
-        READ_NAME: dict.fromkeys(("path", "format", "options", "on_missing", "match", "recursive")),
+        READ_NAME: dict.fromkeys(("path", "format", "options", "on_missing", "match", "recursive", *WINDOW_ARGUMENTS)),
     }),
     checks=MappingProxyType({READ_NAME: check_read}),
 )
@@ -91,7 +94,7 @@ FILE_DUCKDB_CAPABILITIES: Final = EngineCapabilities(
     engine="duckdb",
     operation_kinds=frozenset({OperationKind.READ, OperationKind.WRITE}),
     arguments=MappingProxyType({
-        READ_NAME: dict.fromkeys(("path", "format", "options", *INGEST_ARGUMENTS)),
+        READ_NAME: dict.fromkeys(("path", "format", "options", "on_missing", *WINDOW_ARGUMENTS, *INGEST_ARGUMENTS)),
         WRITE_NAME: dict(dict.fromkeys(("path", "format", "options", "split_by", "layout", "file_name",
                                         "partition_by")), mode=DUCKDB_WRITE_MODES),
     }),
