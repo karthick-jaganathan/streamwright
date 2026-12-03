@@ -319,6 +319,7 @@ def test_connections_lookups_and_the_state_store_are_checked_as_a_jobs():
 
 def test_a_connections_credentials_are_checked_without_its_connector(monkeypatch):
     monkeypatch.setattr(job_parts, "load_adapters", lambda providers: ({}, dict.fromkeys(providers, "not installed")))
+    monkeypatch.setattr(job_parts, "check_lookup_drivers", lambda view: [])     # psycopg may be missing too
 
     def literal(doc):
         doc["spec"]["lookups"] = {"q": {"type": "database", "connection": "db", "query": "SELECT 1"}}

@@ -41,7 +41,6 @@ from streamwright.core.jobs.grammar import CONNECTION_HTTP_KEYS, CONNECTION_POLI
 from streamwright.core.jobs.lookups.extract import LookupFailedError
 from streamwright.core.jobs.lookups.tables import Rows, query_tables, table_rows
 from streamwright.core.jobs.path_windows import WINDOW_ARGUMENTS, read_paths
-from streamwright.core.runtime import components, source_connectors
 from streamwright.core.runtime.connector_types import ConnectorContext, ConnectorError
 from streamwright.core.runtime.logs import fields
 from streamwright.core.runtime.logs.context import bind
@@ -88,6 +87,7 @@ class _JobMasking:
 
 def _reader(name, provider, connection, context):
     """(session, reader) of the connection through its connector's source adapter, which must hold files."""
+    from streamwright.core.runtime import components, source_connectors  # noqa: PLC0415  import cycle via io.file_rules
     try:
         definition = components.load(provider)
     except components.ComponentLoadError as exc:

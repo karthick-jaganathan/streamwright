@@ -1,7 +1,7 @@
 # Code standards (docs/design/connector-contract.md section 7), with scripts/check_code_standards.py for what ruff
 # cannot check. Blocking: `make lint` runs both, and `make test` and CI run `make lint`.
 line-length = 120
-target-version = "py311"
+target-version = "py312"
 # .contract-repos: CI checkouts of the companion repositories, which lint themselves
 extend-exclude = ["docs/_site", "**/build", "**/.venv", ".contract-repos"]
 

@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONNECTORS = ROOT / "connectors"
 ALLOWLIST = ROOT / "scripts/vendor_catalog_allowlist.txt"
-PYTHONS = ("3.11", "3.12", "3.13")
+PYTHONS = ("3.12", "3.13")
 VENDOR_CATALOG_LITERALS = 5  # a module-level mapping/tuple/frozenset of this many string literals is a vendor catalog
 
 

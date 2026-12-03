@@ -20,6 +20,8 @@ import datetime
 import logging
 import os
 import sqlite3
+import subprocess
+import sys
 
 import duckdb
 import pytest
@@ -81,6 +83,13 @@ def _job(tmp, **lookups):
         "steps": [{"name": "s", "sql": "SELECT 1 AS x"}],
         "outputs": [{"name": "o", "connection": "wh", "step": "s", "table": "t", "mode": "overwrite"}],
     }
+
+
+def test_the_file_rules_import_on_their_own():
+    # a files lookup opens its connection through the runtime, which imports io: io imported first must not cycle
+    done = subprocess.run([sys.executable, "-c", "import streamwright.core.io.file_rules"], capture_output=True,
+                          text=True, check=False)
+    assert done.returncode == 0, done.stderr
 
 
 def test_a_files_lookup_lists_each_rows_folder_with_metadata_and_leaves_out_unreadable_names(nas, caplog):
