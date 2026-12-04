@@ -390,7 +390,7 @@ def _run(raw, *, config, secret_map, allowed_connectors, dry_run, base_dir, reda
                                   log_row_values=log_row_values, state=store)
 
         consumer, publishers, brokers = _broker_calls(job, rules)
-        calls = apply_calls(job, raw["connections"], rules.connectors)
+        calls = apply_calls(job, raw["connections"], rules.apply_connectors)
         delivered = DeliveredResponses(session, job, rules.adapters, calls, redact, state=store)
         applier = Applier(calls, config=values, secrets=secret_map, redact=redact, log_row_values=log_row_values,
                           on_results=delivered.delivered if delivered.outputs else None)

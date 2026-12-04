@@ -112,6 +112,19 @@ def test_drain_consumes_in_batches_writes_publishes_and_acks(tmp_path, bus):
         assert con.execute("SELECT count(*), min(source), max(order_id) FROM orders").fetchall() == [(5, "test", 5)]
 
 
+def test_publish_output_of_an_installed_connector_is_not_an_apply_output(tmp_path, monkeypatch):
+    # kafka and sqs are installed connectors with a DuckDB adapter: their publish is the adapter's broker
+    found = FakeBus([_message(1)])
+
+    def rules(job, allowed=None, entry_points=None):
+        adapters, _ = load_adapters(["duckdb"])
+        return DuckDBRules(dict(adapters, fakebus=FakeBusAdapter(found)), connectors={"fakebus"})
+    monkeypatch.setattr(engine, "duckdb_rules", rules)
+    result = engine.run_job(_job(tmp_path))
+    assert result.exit_code == 0, result.error
+    assert [destination for destination, _, _ in found.published] == ["orders.done"]
+
+
 def test_once_takes_one_batch_and_follow_needs_a_consumer(tmp_path, bus):
     assert len(engine.run_job(_job(tmp_path), max_messages=3).batches) == 1
     assert bus.queue == [_message(4, source="test"), _message(5, source="test")]
