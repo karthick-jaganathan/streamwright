@@ -177,6 +177,12 @@ class DuckDBRules(JobRules):
         self.adapters = dict(adapters)
         self.connectors = set(connectors if connectors is not None else components.available())
 
+    @property
+    def apply_connectors(self):
+        """The connectors an output may call as an apply output: those without a DuckDB adapter (an output on one with
+        an adapter is the adapter's write or publish, e.g. kafka's)."""
+        return self.connectors - self.adapters.keys()
+
     @staticmethod
     def macro_problems(paths, base_dir):
         """The problems of the job's `macros:` files, made in a scratch DuckDB (core.sql.macros)."""
@@ -303,7 +309,7 @@ class DuckDBRules(JobRules):
         return adapter is not None and adapter.returns_rows
 
     def check_apply(self, output, connection):
-        if connection["provider"] in self.adapters or not is_apply_output(output, connection, self.connectors):
+        if not is_apply_output(output, connection, self.apply_connectors):
             return None
         return check_apply(output, connection)
 
